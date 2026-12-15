@@ -1,4 +1,4 @@
-import { getPrisma } from "../../infra/prisma.js";
+import { getPrisma, withTenantTx } from "../../infra/prisma.js";
 import { getRedisCache } from "../../infra/redisCache.js";
 import type { ActorRole } from "../../shared/plugins/tenant.js";
 
@@ -97,6 +97,7 @@ export async function invalidateOrgAuthz(orgId: string): Promise<void> {
 
 export async function getUserAuthzState(
   userId: string,
+  organizationId: string,
   forceAuthoritative = false,
 ): Promise<CachedUserAuthz | null> {
   if (!forceAuthoritative) {
@@ -111,9 +112,7 @@ export async function getUserAuthzState(
   }
 
   const readStartedAtMs = Date.now();
-  const prisma = getPrisma();
-  const user = await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
+  const user = await withTenantTx(organizationId, async (tx) => {
     return tx.user.findUnique({
       where: { id: userId },
       select: {

@@ -1,12 +1,13 @@
 import { getEnv } from "../infra/env.js";
-import { closePrisma, getPrisma } from "../infra/prisma.js";
+import { closePrisma, initWorkerPrisma } from "../infra/prisma.js";
 import { closeRedisCache } from "../infra/redisCache.js";
 import { closeRedisQueue, getRedisQueue } from "../infra/redisQueue.js";
 
 getEnv();
 
 async function startWorker() {
-  await getPrisma().$queryRaw`SELECT 1`;
+  const prisma = initWorkerPrisma();
+  await prisma.$queryRaw`SELECT 1`;
   const queueRedis = getRedisQueue();
   if (queueRedis.status === "wait") await queueRedis.connect();
   await queueRedis.ping();

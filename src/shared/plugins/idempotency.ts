@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { sha256Hex } from "../../infra/crypto.js";
 import { getPrisma, type TxClient } from "../../infra/prisma.js";
 import { ConflictError } from "../errors/AppError.js";
@@ -5,9 +6,9 @@ import { ConflictError } from "../errors/AppError.js";
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Executes a mutation and persists its IdempotencyRecord inside a SINGLE
- * PostgreSQL transaction so a committed mutation can never lose its
- * idempotency record on failure.
+ * Reserves the unique IdempotencyRecord BEFORE executing the business mutation
+ * inside a single PostgreSQL transaction. Concurrent requests with the same
+ * key block on `FOR UPDATE` until the winner commits or rolls back.
  */
 export async function runWithIdempotencyTx<T>(params: {
   idempotencyKey?: string;
@@ -35,25 +36,48 @@ export async function runWithIdempotencyTx<T>(params: {
       return { statusCode: params.statusCode, body, replayed: false };
     }
 
-    const existingRows = await tx.$queryRaw<
-      Array<{
-        request_hash: string;
-        status_code: number | null;
-        response_body: unknown;
-      }>
-    >`
-      SELECT request_hash, status_code, response_body
-      FROM "IdempotencyRecord"
-      WHERE user_id = ${params.userId}::uuid
-        AND method = ${params.method}
-        AND path = ${params.path}
-        AND idempotency_key = ${params.idempotencyKey}
-      FOR UPDATE
+    const recordId = randomUUID();
+    const expiresAt = new Date(Date.now() + IDEMPOTENCY_TTL_MS);
+
+    // Reserve the key atomically before executing the business mutation
+    const inserted = await tx.$queryRaw<Array<{ id: string }>>`
+      INSERT INTO "IdempotencyRecord" (
+        id, organization_id, user_id, idempotency_key, method, path, request_hash, expires_at
+      )
+      VALUES (
+        ${recordId}::uuid,
+        ${params.organizationId}::uuid,
+        ${params.userId}::uuid,
+        ${params.idempotencyKey},
+        ${params.method},
+        ${params.path},
+        ${requestHash},
+        ${expiresAt}
+      )
+      ON CONFLICT (user_id, method, path, idempotency_key) DO NOTHING
+      RETURNING id
     `;
 
-    const existing = existingRows[0];
-    if (existing) {
-      if (existing.request_hash !== requestHash) {
+    if (inserted.length === 0) {
+      // Another request already inserted or completed this key; lock & inspect
+      const existingRows = await tx.$queryRaw<
+        Array<{
+          request_hash: string;
+          status_code: number | null;
+          response_body: unknown;
+        }>
+      >`
+        SELECT request_hash, status_code, response_body
+        FROM "IdempotencyRecord"
+        WHERE user_id = ${params.userId}::uuid
+          AND method = ${params.method}
+          AND path = ${params.path}
+          AND idempotency_key = ${params.idempotencyKey}
+        FOR UPDATE
+      `;
+
+      const existing = existingRows[0];
+      if (!existing || existing.request_hash !== requestHash) {
         throw new ConflictError(
           "IDEMPOTENCY_CONFLICT",
           "Idempotency-Key reused with different request payload",
@@ -66,31 +90,17 @@ export async function runWithIdempotencyTx<T>(params: {
           replayed: true,
         };
       }
+      throw new ConflictError(
+        "IDEMPOTENCY_IN_PROGRESS",
+        "A request with this Idempotency-Key is already in progress",
+      );
     }
 
     const body = await params.fn(tx);
 
-    await tx.idempotencyRecord.upsert({
-      where: {
-        userId_method_path_idempotencyKey: {
-          userId: params.userId,
-          method: params.method,
-          path: params.path,
-          idempotencyKey: params.idempotencyKey,
-        },
-      },
-      create: {
-        organizationId: params.organizationId,
-        userId: params.userId,
-        idempotencyKey: params.idempotencyKey,
-        method: params.method,
-        path: params.path,
-        requestHash,
-        statusCode: params.statusCode,
-        responseBody: body as object,
-        expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
-      },
-      update: {
+    await tx.idempotencyRecord.update({
+      where: { id: recordId },
+      data: {
         statusCode: params.statusCode,
         responseBody: body as object,
       },
