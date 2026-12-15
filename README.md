@@ -1,37 +1,58 @@
-# LearnForge Backend
+# LearnForge
 
-Multi-tenant B2B Learning Management System (LMS) backend service built as a modular monolith.
+LearnForge is a multi-tenant B2B Learning Management System (LMS) designed for corporate learning, employee training, assessments, and certification.
+
+The backend follows a modular monolith architecture with a focus on scalability, security, reliability, data integrity, and maintainability.
 
 ## Tech Stack
 
-- Node.js, TypeScript, Fastify, Zod
-- PostgreSQL (Prisma ORM v7)
-- Redis (caching, rate limiting, progress buffering, BullMQ)
-- S3-compatible storage (MinIO locally, Cloudflare R2 in production)
-- Docker, Prometheus, Grafana, Vitest
+- **Runtime:** Node.js
+- **Language:** TypeScript
+- **Framework:** Fastify
+- **Database:** PostgreSQL (Neon)
+- **ORM:** Prisma ORM 7
+- **Caching:** Redis (Upstash)
+- **Background Jobs:** BullMQ
+- **Object Storage:** Cloudflare R2 / MinIO
+- **Email:** Nodemailer
+- **Logging:** Pino
+- **Monitoring:** Prometheus and Grafana
+- **Testing:** Vitest
+- **Infrastructure:** Docker, Nginx, AWS EC2
 
-## Local Setup
+## Key Features
 
-1. Copy environment variables:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+- Multi-tenant architecture with tenant isolation
+- Authentication and role-based access control
+- Organization and employee management
+- Employee seat allocation
+- Course management and versioning
+- Secure video delivery and progress tracking
+- Online assessments and automated grading
+- Certificate generation and verification
+- Background job processing
+- Administrative audit logs
 
-2. Start local infrastructure:
-   ```powershell
-   docker compose -f docker/docker-compose.dev.yml up -d
-   ```
+## Engineering Highlights
 
-3. Install dependencies, generate Prisma client, and apply migrations:
-   ```powershell
-   npm install
-   npx prisma generate
-   npx prisma migrate deploy
-   ```
+- Modular monolith architecture
+- Framework-independent business logic
+- PostgreSQL Row-Level Security
+- Transactional Outbox Pattern
+- Redis write-behind caching
+- Database transactions and concurrency control
+- Idempotent API operations
+- Provider-independent infrastructure adapters
+- Graceful shutdown and structured logging
 
-4. Run the API, worker, and tests:
-   ```powershell
-   npm run dev
-   npm run worker:dev
-   npm test
-   ```
+## Development Environment
+
+The backend uses Docker-based local infrastructure, enabling development without external cloud service accounts.
+
+## Project Status
+
+Currently under active development.
+
+## Author
+
+Harshit Kumar

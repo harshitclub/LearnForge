@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import cookie from "@fastify/cookie";
+import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
 import {
@@ -16,6 +17,9 @@ import { getPrisma } from "./infra/prisma.js";
 import { getRedisCache } from "./infra/redisCache.js";
 import { getRedisQueue } from "./infra/redisQueue.js";
 import { AppError } from "./shared/errors/AppError.js";
+import { authRoutes } from "./modules/auth/auth.routes.js";
+import { organizationRoutes } from "./modules/organizations/organizations.routes.js";
+import { userRoutes } from "./modules/users/users.routes.js";
 
 export function buildApp(): FastifyInstance {
   const env = getEnv();
@@ -79,6 +83,21 @@ export function buildApp(): FastifyInstance {
     credentials: true,
   });
   app.register(cookie);
+
+  app.register(rateLimit, {
+    global: false,
+    redis: getRedisCache(),
+    skipOnError: true,
+  });
+
+  app.register(
+    async (api) => {
+      await api.register(authRoutes);
+      await api.register(organizationRoutes);
+      await api.register(userRoutes);
+    },
+    { prefix: "/api/v1" },
+  );
 
   if (env.NODE_ENV !== "production") {
     app.register(swagger, {
