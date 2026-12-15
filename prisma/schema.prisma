@@ -1,0 +1,562 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  SUPER_ADMIN
+  CLIENT_ADMIN
+  EMPLOYEE
+}
+
+enum OrgStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  DISABLED
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  CANCELLED
+}
+
+enum CourseStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum VersionStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  COMPLETED
+  REVOKED
+}
+
+enum UploadStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  EXPIRED
+}
+
+enum VideoStatus {
+  UPLOADING
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+  EXPIRED
+}
+
+enum CertificateStatus {
+  PENDING_GENERATION
+  GENERATING
+  ISSUED
+  FAILED
+  REVOKED
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  DISPATCHED
+  FAILED
+}
+
+enum EmailStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+enum ImportStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  FAILED
+}
+
+model Organization {
+  id               String    @id @default(uuid()) @db.Uuid
+  name             String
+  slug             String    @unique
+  status           OrgStatus @default(ACTIVE)
+  maxEmployees     Int       @map("max_employees")
+  canUploadCourses Boolean   @default(false) @map("can_upload_courses")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  domains          OrganizationDomain[]
+  users            User[]
+  invitations      Invitation[]
+  courseAccesses   OrganizationCourseAccess[]
+  enrollments      CourseEnrollment[]
+  bulkImportJobs   BulkImportJob[]
+  emailDeliveries  EmailDelivery[]
+  auditLogs        AuditLog[]
+}
+
+model OrganizationDomain {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  domain         String       @unique
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+}
+
+model User {
+  id             String     @id @default(uuid()) @db.Uuid
+  organizationId String     @map("organization_id") @db.Uuid
+  email          String     @unique
+  fullName       String     @map("full_name")
+  passwordHash   String     @map("password_hash")
+  role           Role       @default(EMPLOYEE)
+  status         UserStatus @default(PENDING_VERIFICATION)
+  tokenVersion   Int        @default(1) @map("token_version")
+  mfaEnabled     Boolean    @default(false) @map("mfa_enabled")
+  mfaSecretEnc   String?    @map("mfa_secret_enc")
+  disabledAt     DateTime?  @map("disabled_at") @db.Timestamptz(6)
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  mfaCodes       MfaRecoveryCode[]
+  refreshTokens  RefreshToken[]
+  enrollments    CourseEnrollment[]
+  attempts       AssessmentAttempt[]
+  certificates   Certificate[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, status])
+  @@index([organizationId, role, status])
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  codeHash  String    @map("code_hash")
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model RefreshToken {
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  familyId          String    @map("family_id") @db.Uuid
+  tokenHash         String    @unique @map("token_hash")
+  replacedByTokenId String?   @map("replaced_by_token_id") @db.Uuid
+  usedAt            DateTime? @map("used_at") @db.Timestamptz(6)
+  revokedAt         DateTime? @map("revoked_at") @db.Timestamptz(6)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, familyId])
+  @@index([expiresAt])
+}
+
+model Invitation {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  email          String
+  role           Role         @default(EMPLOYEE)
+  tokenHash      String       @unique @map("token_hash")
+  status         InviteStatus @default(PENDING)
+  invitedById    String       @map("invited_by_id") @db.Uuid
+  expiresAt      DateTime     @map("expires_at") @db.Timestamptz(6)
+  acceptedAt     DateTime?    @map("accepted_at") @db.Timestamptz(6)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, expiresAt])
+  @@index([organizationId, role, status, expiresAt])
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId])
+}
+
+model BulkImportJob {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  createdById    String       @map("created_by_id") @db.Uuid
+  r2ObjectKey    String       @map("r2_object_key")
+  status         ImportStatus @default(PENDING)
+  totalRows      Int          @default(0) @map("total_rows")
+  processedRows  Int          @default(0) @map("processed_rows")
+  failedRows     Int          @default(0) @map("failed_rows")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  rows           BulkImportRow[]
+
+  @@index([organizationId, createdAt])
+}
+
+model BulkImportRow {
+  id        String        @id @default(uuid()) @db.Uuid
+  jobId     String        @map("job_id") @db.Uuid
+  rowNumber Int           @map("row_number")
+  email     String
+  status    String
+  error     String?
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  job       BulkImportJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, rowNumber])
+}
+
+model Course {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String?      @map("organization_id") @db.Uuid
+  title          String
+  description    String
+  status         CourseStatus @default(DRAFT)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  versions       CourseVersion[]
+  accesses       OrganizationCourseAccess[]
+  assessment     Assessment?
+}
+
+model CourseVersion {
+  id            String        @id @default(uuid()) @db.Uuid
+  courseId      String        @map("course_id") @db.Uuid
+  versionNumber Int           @map("version_number")
+  status        VersionStatus @default(DRAFT)
+  publishedAt   DateTime?     @map("published_at") @db.Timestamptz(6)
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  course        Course               @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  videos        CourseVersionVideo[]
+  enrollments   CourseEnrollment[]
+  assessmentVer AssessmentVersion?
+
+  @@unique([courseId, versionNumber])
+}
+
+model OrganizationCourseAccess {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  courseId       String       @map("course_id") @db.Uuid
+  grantedAt      DateTime     @default(now()) @map("granted_at") @db.Timestamptz(6)
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  course         Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, courseId])
+}
+
+model Video {
+  id              String      @id @default(uuid()) @db.Uuid
+  title           String
+  durationSeconds Int         @default(0) @map("duration_seconds")
+  sizeBytes       BigInt      @default(0) @map("size_bytes")
+  finalObjectKey  String?     @unique @map("final_object_key")
+  status          VideoStatus @default(UPLOADING)
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  upload          VideoUpload?
+  versionLinks    CourseVersionVideo[]
+}
+
+model VideoUpload {
+  id               String       @id @default(uuid()) @db.Uuid
+  videoId          String       @unique @map("video_id") @db.Uuid
+  stagingObjectKey String       @unique @map("staging_object_key")
+  expectedBytes    BigInt       @map("expected_bytes")
+  contentType      String       @map("content_type")
+  status           UploadStatus @default(PENDING)
+  expiresAt        DateTime     @map("expires_at") @db.Timestamptz(6)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  video            Video        @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@index([status, expiresAt])
+}
+
+model CourseVersionVideo {
+  id              String        @id @default(uuid()) @db.Uuid
+  courseVersionId String        @map("course_version_id") @db.Uuid
+  videoId         String        @map("video_id") @db.Uuid
+  orderIndex      Int           @map("order_index")
+  isRequired      Boolean       @default(true) @map("is_required")
+
+  courseVersion   CourseVersion @relation(fields: [courseVersionId], references: [id], onDelete: Restrict)
+  video           Video         @relation(fields: [videoId], references: [id], onDelete: Restrict)
+
+  @@unique([courseVersionId, orderIndex])
+  @@unique([courseVersionId, videoId])
+}
+
+model CourseEnrollment {
+  id              String           @id @default(uuid()) @db.Uuid
+  organizationId  String           @map("organization_id") @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  courseId        String           @map("course_id") @db.Uuid
+  courseVersionId String           @map("course_version_id") @db.Uuid
+  status          EnrollmentStatus @default(ACTIVE)
+  assignedAt      DateTime         @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  updatedAt       DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user            User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  courseVersion   CourseVersion    @relation(fields: [courseVersionId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, courseId])
+  @@unique([organizationId, id])
+  @@index([organizationId, courseId])
+}
+
+model PlaybackSession {
+  id                 String   @id @default(uuid()) @db.Uuid
+  organizationId     String   @map("organization_id") @db.Uuid
+  userId             String   @map("user_id") @db.Uuid
+  courseVersionId    String   @map("course_version_id") @db.Uuid
+  videoId            String   @map("video_id") @db.Uuid
+  sessionGeneration  Int      @map("session_generation")
+  lastSequenceNumber Int      @default(0) @map("last_sequence_number")
+  lastHeartbeatAt    DateTime @default(now()) @map("last_heartbeat_at") @db.Timestamptz(6)
+  expiresAt          DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([organizationId, userId, videoId])
+}
+
+model VideoProgress {
+  id                String    @id @default(uuid()) @db.Uuid
+  organizationId    String    @map("organization_id") @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  courseVersionId   String    @map("course_version_id") @db.Uuid
+  videoId           String    @map("video_id") @db.Uuid
+  watchedIntervals  Json      @default("[]") @map("watched_intervals")
+  uniqueWatchedSecs Int       @default(0) @map("unique_watched_secs")
+  lastPositionSecs  Int       @default(0) @map("last_position_secs")
+  isCompleted       Boolean   @default(false) @map("is_completed")
+  completedAt       DateTime? @map("completed_at") @db.Timestamptz(6)
+  revision          Int       @default(0)
+  sessionGeneration Int       @default(0) @map("session_generation")
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([userId, courseVersionId, videoId])
+  @@index([organizationId, userId])
+}
+
+model Assessment {
+  id        String              @id @default(uuid()) @db.Uuid
+  courseId  String              @unique @map("course_id") @db.Uuid
+  createdAt DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  course    Course              @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  versions  AssessmentVersion[]
+}
+
+model AssessmentVersion {
+  id                  String        @id @default(uuid()) @db.Uuid
+  assessmentId        String        @map("assessment_id") @db.Uuid
+  courseVersionId     String        @unique @map("course_version_id") @db.Uuid
+  versionNumber       Int           @map("version_number")
+  passingScorePercent Int           @map("passing_score_percent")
+  maxAttempts         Int           @map("max_attempts")
+  timeLimitMinutes    Int           @map("time_limit_minutes")
+  status              VersionStatus @default(DRAFT)
+  createdAt           DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  assessment          Assessment          @relation(fields: [assessmentId], references: [id], onDelete: Restrict)
+  courseVersion       CourseVersion       @relation(fields: [courseVersionId], references: [id], onDelete: Restrict)
+  questions           Question[]
+  attempts            AssessmentAttempt[]
+
+  @@unique([assessmentId, versionNumber])
+}
+
+model Question {
+  id                  String            @id @default(uuid()) @db.Uuid
+  assessmentVersionId String            @map("assessment_version_id") @db.Uuid
+  orderIndex          Int               @map("order_index")
+  prompt              String
+
+  assessmentVersion   AssessmentVersion @relation(fields: [assessmentVersionId], references: [id], onDelete: Restrict)
+  options             QuestionOption[]
+
+  @@unique([assessmentVersionId, orderIndex])
+}
+
+model QuestionOption {
+  id         String   @id @default(uuid()) @db.Uuid
+  questionId String   @map("question_id") @db.Uuid
+  label      String
+  isCorrect  Boolean  @default(false) @map("is_correct")
+
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@index([questionId])
+}
+
+model AssessmentAttempt {
+  id                  String        @id @default(uuid()) @db.Uuid
+  organizationId      String        @map("organization_id") @db.Uuid
+  userId              String        @map("user_id") @db.Uuid
+  assessmentId        String        @map("assessment_id") @db.Uuid
+  assessmentVersionId String        @map("assessment_version_id") @db.Uuid
+  status              AttemptStatus @default(IN_PROGRESS)
+  scorePercent        Int?          @map("score_percent")
+  passed              Boolean?
+  gradingSnapshot     Json?         @map("grading_snapshot")
+  startedAt           DateTime      @default(now()) @map("started_at") @db.Timestamptz(6)
+  expiresAt           DateTime      @map("expires_at") @db.Timestamptz(6)
+  submittedAt         DateTime?     @map("submitted_at") @db.Timestamptz(6)
+
+  user                User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  assessmentVersion   AssessmentVersion @relation(fields: [assessmentVersionId], references: [id], onDelete: Restrict)
+  certificate         Certificate?
+
+  @@index([organizationId, userId, assessmentId])
+}
+
+model Certificate {
+  id                  String            @id @default(uuid()) @db.Uuid
+  organizationId      String            @map("organization_id") @db.Uuid
+  userId              String            @map("user_id") @db.Uuid
+  courseId            String            @map("course_id") @db.Uuid
+  courseVersionId     String            @map("course_version_id") @db.Uuid
+  attemptId           String            @unique @map("attempt_id") @db.Uuid
+  verificationCode    String            @unique @map("verification_code")
+  status              CertificateStatus @default(PENDING_GENERATION)
+  snapshot            Json
+  regenerationCount   Int               @default(0) @map("regeneration_count")
+  pdfObjectKey        String?           @map("pdf_object_key")
+  generationClaimedAt DateTime?         @map("generation_claimed_at") @db.Timestamptz(6)
+  generationLeaseExp  DateTime?         @map("generation_lease_exp") @db.Timestamptz(6)
+  revokedAt           DateTime?         @map("revoked_at") @db.Timestamptz(6)
+  revokedReason       String?           @map("revoked_reason")
+  issuedAt            DateTime?         @map("issued_at") @db.Timestamptz(6)
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user                User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  attempt             AssessmentAttempt @relation(fields: [attemptId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, courseVersionId])
+  @@index([organizationId, userId])
+}
+
+model OutboxEvent {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String?      @map("organization_id") @db.Uuid
+  eventType      String       @map("event_type")
+  payload        Json
+  status         OutboxStatus @default(PENDING)
+  attempts       Int          @default(0)
+  claimedAt      DateTime?    @map("claimed_at") @db.Timestamptz(6)
+  claimedBy      String?      @map("claimed_by")
+  leaseExpiresAt DateTime?    @map("lease_expires_at") @db.Timestamptz(6)
+  nextAttemptAt  DateTime     @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  lastError      String?      @map("last_error")
+  dispatchedAt   DateTime?    @map("dispatched_at") @db.Timestamptz(6)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([status, nextAttemptAt, createdAt])
+}
+
+model EmailDelivery {
+  id                String      @id @default(uuid()) @db.Uuid
+  organizationId    String?     @map("organization_id") @db.Uuid
+  outboxEventId     String?     @map("outbox_event_id") @db.Uuid
+  recipientEmail    String      @map("recipient_email")
+  templateName      String      @map("template_name")
+  status            EmailStatus @default(PENDING)
+  attempts          Int         @default(0)
+  providerMessageId String?     @map("provider_message_id")
+  lastError         String?     @map("last_error")
+  sentAt            DateTime?   @map("sent_at") @db.Timestamptz(6)
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization      Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, createdAt])
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String?  @map("organization_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  idempotencyKey String   @map("idempotency_key")
+  method         String
+  path           String
+  requestHash    String   @map("request_hash")
+  statusCode     Int?     @map("status_code")
+  responseBody   Json?    @map("response_body")
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([userId, method, path, idempotencyKey])
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String?       @map("organization_id") @db.Uuid
+  actorId        String        @map("actor_id") @db.Uuid
+  action         String
+  targetType     String        @map("target_type")
+  targetId       String        @map("target_id")
+  metadata       Json?
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+}
