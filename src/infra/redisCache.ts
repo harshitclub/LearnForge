@@ -10,6 +10,7 @@ export function getRedisCache(): Redis {
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false,
     connectTimeout: 2000,
+    commandTimeout: 1000,
     lazyConnect: true,
   });
   return cacheClient;

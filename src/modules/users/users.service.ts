@@ -59,6 +59,17 @@ export async function inviteUserInTx(
     );
   }
 
+  // Expire any stale PENDING invitations for this email before checking/creating replacement
+  await tx.invitation.updateMany({
+    where: {
+      organizationId: targetOrgId,
+      email,
+      status: "PENDING",
+      expiresAt: { lte: new Date() },
+    },
+    data: { status: "EXPIRED" },
+  });
+
   const existingInvite = await tx.invitation.findFirst({
     where: {
       organizationId: targetOrgId,
@@ -154,6 +165,16 @@ export async function updateUserStatus(
       throw new ForbiddenError(
         "INSUFFICIENT_ROLE",
         "CLIENT_ADMIN can only manage EMPLOYEE accounts",
+      );
+    }
+
+    if (
+      input.status === "ACTIVE" &&
+      user.status === "PENDING_VERIFICATION"
+    ) {
+      throw new ConflictError(
+        "EMAIL_NOT_VERIFIED",
+        "Cannot activate an unverified user account",
       );
     }
 

@@ -163,6 +163,9 @@ export async function setupMfa(userId: string) {
   if (!user || user.role !== "SUPER_ADMIN") {
     throw new ForbiddenError("INSUFFICIENT_ROLE", "MFA setup is for SUPER_ADMIN");
   }
+  if (user.mfaEnabled) {
+    throw new ConflictError("MFA_ALREADY_ENABLED", "MFA is already enabled");
+  }
 
   const secret = generateSecret();
   const otpauthUri = generateURI({
@@ -187,10 +190,13 @@ export async function enableMfa(userId: string, code: string) {
   await withSuperAdminBypassTx(async (tx) => {
     const user = await tx.user.findUnique({
       where: { id: userId },
-      select: { id: true, mfaSecretEnc: true },
+      select: { id: true, mfaSecretEnc: true, mfaEnabled: true },
     });
     if (!user?.mfaSecretEnc) {
       throw new NotFoundError("MFA_NOT_INITIALIZED", "Run MFA setup first");
+    }
+    if (user.mfaEnabled) {
+      throw new ConflictError("MFA_ALREADY_ENABLED", "MFA is already enabled");
     }
 
     const secret = decryptSensitiveText(user.mfaSecretEnc);
@@ -265,20 +271,24 @@ export async function verifyMfaChallenge(
     }
 
     const secret = decryptSensitiveText(u.mfaSecretEnc);
-    const totpValid = verifySync({ secret, token: code }).valid;
+    let totpValid = false;
+    if (/^\d{6}$/.test(code)) {
+      try {
+        totpValid = verifySync({ secret, token: code }).valid;
+      } catch {
+        totpValid = false;
+      }
+    }
 
     if (!totpValid) {
       const codeHash = sha256Hex(code);
-      const recovery = await tx.mfaRecoveryCode.findFirst({
+      const consumed = await tx.mfaRecoveryCode.updateMany({
         where: { userId: u.id, codeHash, usedAt: null },
-      });
-      if (!recovery) {
-        throw new UnauthorizedError("INVALID_MFA_CODE", "Invalid MFA code");
-      }
-      await tx.mfaRecoveryCode.update({
-        where: { id: recovery.id },
         data: { usedAt: new Date() },
       });
+      if (consumed.count !== 1) {
+        throw new UnauthorizedError("INVALID_MFA_CODE", "Invalid MFA code");
+      }
     }
 
     return u;

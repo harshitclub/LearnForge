@@ -45,7 +45,7 @@ function buildAuthHook(forceAuthoritative: boolean) {
     }
 
     const [userAuthz, orgAuthz] = await Promise.all([
-      getUserAuthzState(payload.sub, forceAuthoritative),
+      getUserAuthzState(payload.sub, payload.orgId, forceAuthoritative),
       getOrgAuthzState(payload.orgId, forceAuthoritative),
     ]);
 
@@ -141,4 +141,9 @@ export async function verifyCookieCsrfOrigin(
       throw new ForbiddenError("CSRF_ORIGIN_MISMATCH", "Invalid request referer");
     }
   }
+
+  throw new ForbiddenError(
+    "CSRF_ORIGIN_MISSING",
+    "Missing Origin or Referer header",
+  );
 }

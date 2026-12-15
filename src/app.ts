@@ -125,13 +125,35 @@ export function buildApp(): FastifyInstance {
       });
     }
 
-    const fastifyErr = err as { validation?: unknown; statusCode?: number; message?: string };
+    const fastifyErr = err as {
+      validation?: unknown;
+      statusCode?: number;
+      code?: string;
+      message?: string;
+    };
     if (fastifyErr.validation) {
       return reply.status(400).send({
         error: {
           code: "VALIDATION_ERROR",
           message: "Invalid request payload",
           details: fastifyErr.validation,
+          requestId: req.id,
+        },
+      });
+    }
+
+    if (
+      fastifyErr.statusCode &&
+      fastifyErr.statusCode >= 400 &&
+      fastifyErr.statusCode < 500
+    ) {
+      return reply.status(fastifyErr.statusCode).send({
+        error: {
+          code:
+            fastifyErr.statusCode === 429
+              ? "RATE_LIMIT_EXCEEDED"
+              : fastifyErr.code ?? "BAD_REQUEST",
+          message: fastifyErr.message ?? "Request rejected",
           requestId: req.id,
         },
       });
@@ -178,13 +200,14 @@ export function buildApp(): FastifyInstance {
         },
       },
     },
-    async (_req, reply) => {
+    async (req, reply) => {
       const details: Record<string, string> = {};
       try {
         await getPrisma().$queryRaw`SELECT 1`;
         details.postgres = "ok";
       } catch (e) {
-        details.postgres = e instanceof Error ? e.message : "error";
+        req.log.error({ err: e }, "Readiness check failed for postgres");
+        details.postgres = "unavailable";
       }
 
       try {
@@ -193,7 +216,8 @@ export function buildApp(): FastifyInstance {
         await cache.ping();
         details.redisCache = "ok";
       } catch (e) {
-        details.redisCache = e instanceof Error ? e.message : "error";
+        req.log.error({ err: e }, "Readiness check failed for redisCache");
+        details.redisCache = "unavailable";
       }
 
       try {
@@ -202,7 +226,8 @@ export function buildApp(): FastifyInstance {
         await queue.ping();
         details.redisQueue = "ok";
       } catch (e) {
-        details.redisQueue = e instanceof Error ? e.message : "error";
+        req.log.error({ err: e }, "Readiness check failed for redisQueue");
+        details.redisQueue = "unavailable";
       }
 
       const ready =

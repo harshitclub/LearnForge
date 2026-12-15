@@ -7,6 +7,7 @@ import {
 } from "node:crypto";
 import argon2 from "argon2";
 import jwt from "jsonwebtoken";
+import { AppError } from "../shared/errors/AppError.js";
 import { getEnv } from "./env.js";
 import type { ActorRole } from "../shared/plugins/tenant.js";
 
@@ -18,13 +19,21 @@ const ARGON2_OPTIONS = {
   raw: false,
 } as const;
 
-// Bound concurrent Argon2id operations to prevent memory/threadpool exhaustion under login bursts
+// Bound concurrent Argon2id operations and waiting queue to prevent OOM under bursts
 const MAX_CONCURRENT_ARGON2 = 4;
+const MAX_ARGON2_QUEUE = 50;
 let activeArgon2 = 0;
 const argon2WaitQueue: Array<() => void> = [];
 
 async function withArgon2Limit<T>(fn: () => Promise<T>): Promise<T> {
   if (activeArgon2 >= MAX_CONCURRENT_ARGON2) {
+    if (argon2WaitQueue.length >= MAX_ARGON2_QUEUE) {
+      throw new AppError(
+        503,
+        "AUTH_OVERLOADED",
+        "Authentication service is busy; please retry shortly",
+      );
+    }
     await new Promise<void>((resolve) => {
       argon2WaitQueue.push(resolve);
     });

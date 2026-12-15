@@ -13,7 +13,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json prisma.config.ts ./
 COPY prisma ./prisma
 COPY src ./src
-RUN npx prisma generate
+RUN DIRECT_URL=postgresql://postgres:postgres@localhost:5432/lms_dev npx prisma generate
 RUN npm run build
 
 FROM base AS runner

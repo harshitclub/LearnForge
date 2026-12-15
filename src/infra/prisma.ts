@@ -6,17 +6,22 @@ import { getEnv } from "./env.js";
 let pool: Pool | null = null;
 let prismaClient: PrismaClient | null = null;
 
-export function getPrisma(): PrismaClient {
+export function getPrisma(overrideUrl?: string): PrismaClient {
   if (prismaClient) return prismaClient;
   const env = getEnv();
   pool = new Pool({
-    connectionString: env.DATABASE_URL,
+    connectionString: overrideUrl ?? env.DATABASE_URL,
     max: 10,
     connectionTimeoutMillis: 10_000,
   });
   const adapter = new PrismaPg(pool);
   prismaClient = new PrismaClient({ adapter });
   return prismaClient;
+}
+
+export function initWorkerPrisma(): PrismaClient {
+  const env = getEnv();
+  return getPrisma(env.WORKER_DATABASE_URL ?? env.DATABASE_URL);
 }
 
 export type TxClient = Prisma.TransactionClient;

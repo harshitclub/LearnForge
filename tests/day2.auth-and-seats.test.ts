@@ -24,6 +24,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
   let employeeId = "";
   let employeeToken = "";
 
+  const testIp = `10.10.${Math.floor(Math.random() * 200)}.${Math.floor(Math.random() * 200)}`;
   const app = buildApp();
 
   beforeAll(async () => {
@@ -79,6 +80,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const loginRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
+      remoteAddress: testIp,
       payload: { email: superAdminEmail, password },
     });
     expect(loginRes.statusCode).toBe(200);
@@ -117,6 +119,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const mfaLoginRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
+      remoteAddress: testIp,
       payload: { email: superAdminEmail, password },
     });
     expect(mfaLoginRes.statusCode).toBe(200);
@@ -137,6 +140,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const verifyRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/mfa/verify",
+      remoteAddress: testIp,
       payload: {
         mfaChallengeToken: mfaPrompt.mfaChallengeToken,
         code: generateSync({ secret }),
@@ -149,6 +153,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const replayMfaRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/mfa/verify",
+      remoteAddress: testIp,
       payload: {
         mfaChallengeToken: mfaPrompt.mfaChallengeToken,
         code: generateSync({ secret }),
@@ -227,6 +232,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const loginRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
+      remoteAddress: testIp,
       payload: { email: adminEmail, password },
     });
     expect(loginRes.statusCode).toBe(200);
@@ -300,6 +306,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const empLogin = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
+      remoteAddress: testIp,
       payload: { email: empEmail, password },
     });
     expect(empLogin.statusCode).toBe(200);
@@ -365,6 +372,7 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const loginRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
+      remoteAddress: testIp,
       payload: {
         email: `clientadmin-${orgAId.slice(0, 8)}@acme.test`,
         password,
