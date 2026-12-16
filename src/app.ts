@@ -11,9 +11,9 @@ import {
   validatorCompiler,
   type ZodTypeProvider,
 } from "fastify-type-provider-zod";
-import { Registry, collectDefaultMetrics, Counter, Histogram } from "prom-client";
 import { z } from "zod";
 import { getEnv } from "./infra/env.js";
+import { createAppMetrics, refreshOperationalGauges } from "./infra/metrics.js";
 import { getPrisma } from "./infra/prisma.js";
 import { getRedisCache } from "./infra/redisCache.js";
 import { getRedisQueue } from "./infra/redisQueue.js";
@@ -25,8 +25,20 @@ import { courseRoutes } from "./modules/courses/courses.routes.js";
 import { enrollmentRoutes } from "./modules/enrollments/enrollments.routes.js";
 import { organizationRoutes } from "./modules/organizations/organizations.routes.js";
 import { progressRoutes } from "./modules/progress/progress.routes.js";
+import { reportingRoutes } from "./modules/reporting/reporting.routes.js";
 import { userRoutes } from "./modules/users/users.routes.js";
 import { videoRoutes } from "./modules/videos/videos.routes.js";
+
+export const PINO_REDACT_PATHS = [
+  "req.headers.authorization",
+  "req.headers.cookie",
+  "*.password",
+  "*.token",
+  "*.playbackUrl",
+  "*.mfaSecret",
+  "*.encryptedToken",
+  "*.rawRefreshToken",
+];
 
 export function buildApp(): FastifyInstance {
   const env = getEnv();
@@ -35,13 +47,7 @@ export function buildApp(): FastifyInstance {
     logger: {
       level: env.LOG_LEVEL,
       redact: {
-        paths: [
-          "req.headers.authorization",
-          "req.headers.cookie",
-          "*.password",
-          "*.token",
-          "*.playbackUrl",
-        ],
+        paths: PINO_REDACT_PATHS,
         censor: "[REDACTED]",
       },
     },
@@ -52,23 +58,7 @@ export function buildApp(): FastifyInstance {
   app.setSerializerCompiler(serializerCompiler);
 
   // Prometheus registry (bounded labels only)
-  const registry = new Registry();
-  collectDefaultMetrics({ register: registry });
-
-  const httpRequestsTotal = new Counter({
-    name: "http_requests_total",
-    help: "Total HTTP requests",
-    labelNames: ["method", "route", "status_code"] as const,
-    registers: [registry],
-  });
-
-  const httpRequestDuration = new Histogram({
-    name: "http_request_duration_seconds",
-    help: "HTTP request duration in seconds",
-    labelNames: ["method", "route", "status_code"] as const,
-    buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
-    registers: [registry],
-  });
+  const metrics = createAppMetrics();
 
   app.addHook("onResponse", (req, reply, done) => {
     const route = req.routeOptions?.url ?? "unmatched";
@@ -78,8 +68,8 @@ export function buildApp(): FastifyInstance {
         route,
         status_code: String(reply.statusCode),
       };
-      httpRequestsTotal.inc(labels);
-      httpRequestDuration.observe(labels, reply.elapsedTime / 1000);
+      metrics.httpRequestsTotal.inc(labels);
+      metrics.httpRequestDuration.observe(labels, reply.elapsedTime / 1000);
     }
     done();
   });
@@ -132,6 +122,7 @@ export function buildApp(): FastifyInstance {
       await api.register(progressRoutes);
       await api.register(assessmentRoutes);
       await api.register(certificateRoutes);
+      await api.register(reportingRoutes);
     },
     { prefix: "/api/v1" },
   );
@@ -271,8 +262,9 @@ export function buildApp(): FastifyInstance {
   );
 
   app.get("/metrics", async (_req, reply) => {
-    reply.header("Content-Type", registry.contentType);
-    return registry.metrics();
+    await refreshOperationalGauges(metrics);
+    reply.header("Content-Type", metrics.registry.contentType);
+    return metrics.registry.metrics();
   });
 
   return app;

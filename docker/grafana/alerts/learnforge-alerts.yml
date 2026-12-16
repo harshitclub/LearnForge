@@ -1,0 +1,25 @@
+groups:
+  - name: learnforge-backend-alerts
+    interval: 30s
+    rules:
+      - alert: HighHttp5xxErrorRate
+        expr: sum(rate(http_requests_total{status_code=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HTTP 5xx error rate exceeds 1%"
+      - alert: OutboxBacklogGrowing
+        expr: outbox_backlog_events{status="PENDING"} > 100 or outbox_backlog_events{status="FAILED"} > 5
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional Outbox backlog or failures elevated"
+      - alert: ProgressBufferFlushDelayed
+        expr: progress_buffer_oldest_dirty_age_seconds > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest unflushed Redis video progress exceeds 120s"
