@@ -1,5 +1,6 @@
 import { withSuperAdminBypassTx, withTenantTx } from "../../infra/prisma.js";
 import {
+  AppError,
   ConflictError,
   ForbiddenError,
   NotFoundError,
@@ -187,15 +188,21 @@ export async function createCourseVersion(
   courseId: string,
 ) {
   return withSuperAdminBypassTx(async (tx) => {
-    const course = await tx.course.findUnique({
-      where: { id: courseId },
-      include: { versions: { orderBy: { versionNumber: "desc" }, take: 1 } },
-    });
-    if (!course) {
+    // Lock parent Course row to serialize concurrent versionNumber allocations
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "Course" WHERE id = ${courseId}::uuid FOR UPDATE
+    `;
+    if (locked.length === 0) {
       throw new NotFoundError("COURSE_NOT_FOUND", "Course not found");
     }
 
-    const nextVersionNumber = (course.versions[0]?.versionNumber ?? 0) + 1;
+    const latest = await tx.courseVersion.findFirst({
+      where: { courseId },
+      orderBy: { versionNumber: "desc" },
+      select: { versionNumber: true },
+    });
+
+    const nextVersionNumber = (latest?.versionNumber ?? 0) + 1;
     const version = await tx.courseVersion.create({
       data: {
         courseId,
@@ -233,6 +240,12 @@ export async function publishCourseVersion(
   return withSuperAdminBypassTx(async (tx) => {
     const version = await tx.courseVersion.findFirst({
       where: { id: versionId, courseId },
+      include: {
+        course: { select: { title: true, description: true, status: true } },
+        videos: {
+          include: { video: { select: { status: true } } },
+        },
+      },
     });
     if (!version) {
       throw new NotFoundError("COURSE_VERSION_NOT_FOUND", "Course version not found");
@@ -241,6 +254,34 @@ export async function publishCourseVersion(
       throw new ConflictError(
         "VERSION_ALREADY_PUBLISHED",
         "Published course versions are immutable",
+      );
+    }
+    if (version.status !== "DRAFT") {
+      throw new ConflictError(
+        "VERSION_NOT_DRAFT",
+        "Only DRAFT course versions can be published",
+      );
+    }
+    if (version.course.status === "ARCHIVED") {
+      throw new AppError(
+        400,
+        "COURSE_ARCHIVED",
+        "Cannot publish a version of an archived course",
+      );
+    }
+    if (version.videos.length === 0) {
+      throw new AppError(
+        400,
+        "COURSE_VERSION_EMPTY",
+        "Cannot publish a course version with no playlist videos",
+      );
+    }
+    const hasInvalidVideo = version.videos.some((v) => v.video.status === "FAILED");
+    if (hasInvalidVideo) {
+      throw new AppError(
+        400,
+        "COURSE_VERSION_INVALID_VIDEO",
+        "Course version contains failed video assets",
       );
     }
 

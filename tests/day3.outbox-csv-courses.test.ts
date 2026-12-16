@@ -375,6 +375,34 @@ describe("Day 3 Outbox, Email Worker, Onboarding, Bulk CSV & Courses", () => {
     const course = createRes.json();
     const v1Id = course.versions[0].id;
 
+    const pubEmptyRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/courses/${course.id}/versions/${v1Id}/publish`,
+      headers: { authorization: `Bearer ${superAdminToken}` },
+    });
+    expect(pubEmptyRes.statusCode).toBe(400);
+
+    // Attach a READY video asset to v1 before publishing
+    await withSuperAdminBypassTx(async (tx) => {
+      const video = await tx.video.create({
+        data: {
+          title: "Intro Video",
+          finalObjectKey: `courses/${course.id}/v1/intro.mp4`,
+          sizeBytes: 1024n,
+          durationSeconds: 180,
+          status: "READY",
+        },
+      });
+      await tx.courseVersionVideo.create({
+        data: {
+          courseVersionId: v1Id,
+          videoId: video.id,
+          orderIndex: 1,
+          isRequired: true,
+        },
+      });
+    });
+
     const pubRes = await app.inject({
       method: "POST",
       url: `/api/v1/courses/${course.id}/versions/${v1Id}/publish`,
@@ -382,6 +410,24 @@ describe("Day 3 Outbox, Email Worker, Onboarding, Bulk CSV & Courses", () => {
     });
     expect(pubRes.statusCode).toBe(200);
     expect(pubRes.json().status).toBe("PUBLISHED");
+
+    // Concurrent version allocations serialize cleanly without 500 P2002
+    const [v2Res, v3Res] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: `/api/v1/courses/${course.id}/versions`,
+        headers: { authorization: `Bearer ${superAdminToken}` },
+      }),
+      app.inject({
+        method: "POST",
+        url: `/api/v1/courses/${course.id}/versions`,
+        headers: { authorization: `Bearer ${superAdminToken}` },
+      }),
+    ]);
+    expect(v2Res.statusCode).toBe(201);
+    expect(v3Res.statusCode).toBe(201);
+    const versionNums = [v2Res.json().versionNumber, v3Res.json().versionNumber].sort();
+    expect(versionNums).toEqual([2, 3]);
 
     // Re-publishing an already published version is blocked
     const repubRes = await app.inject({
@@ -414,5 +460,100 @@ describe("Day 3 Outbox, Email Worker, Onboarding, Bulk CSV & Courses", () => {
       headers: { authorization: `Bearer ${clientAdminBToken}` },
     });
     expect(orgBRes.statusCode).toBe(403);
+  });
+
+  it("Bulk CSV retry resumes skipped rows, derives persisted counts, and rejects unauthorized job creators", async () => {
+    const resumeJobId = randomUUID();
+    await withSuperAdminBypassTx(async (tx) => {
+      await tx.bulkImportJob.create({
+        data: {
+          id: resumeJobId,
+          organizationId: orgBId,
+          createdById: clientAdminBId,
+          r2ObjectKey: `imports/${orgBId}/${resumeJobId}.csv`,
+          status: "PROCESSING",
+        },
+      });
+      await tx.bulkImportRow.create({
+        data: {
+          jobId: resumeJobId,
+          rowNumber: 1,
+          email: `resume1-${runId}@orgb-${runId}.test`,
+          status: "INVITED",
+        },
+      });
+    });
+
+    const resumeCsv = [
+      "email",
+      `resume1-${runId}@orgb-${runId}.test`,
+      `resume2-${runId}@orgb-${runId}.test`,
+    ].join("\n");
+
+    await processBulkCsvJob(
+      getPrisma(),
+      {
+        data: {
+          outboxEventId: randomUUID(),
+          organizationId: orgBId,
+          eventType: "PROCESS_BULK_CSV_IMPORT",
+          payload: {
+            bulkImportJobId: resumeJobId,
+            organizationId: orgBId,
+            r2ObjectKey: `imports/${orgBId}/${resumeJobId}.csv`,
+            actorId: superAdminId, // spoofed payload actorId must be ignored
+          },
+        },
+      } as Job<BulkCsvJobData>,
+      resumeCsv,
+    );
+
+    const resumed = await withSuperAdminBypassTx((tx) =>
+      tx.bulkImportJob.findUnique({ where: { id: resumeJobId } }),
+    );
+    expect(resumed?.status).toBe("COMPLETED");
+    expect(resumed?.processedRows).toBe(2);
+    expect(resumed?.failedRows).toBe(0);
+
+    // Cross-tenant creator in BulkImportJob must be rejected even if payload claims SUPER_ADMIN
+    const badJobId = randomUUID();
+    await withSuperAdminBypassTx((tx) =>
+      tx.bulkImportJob.create({
+        data: {
+          id: badJobId,
+          organizationId: orgBId,
+          createdById: clientAdminAId, // belongs to Org A, not Org B
+          r2ObjectKey: `imports/${orgBId}/${badJobId}.csv`,
+          status: "PENDING",
+        },
+      }),
+    );
+
+    await expect(
+      processBulkCsvJob(
+        getPrisma(),
+        {
+          data: {
+            outboxEventId: randomUUID(),
+            organizationId: orgBId,
+            eventType: "PROCESS_BULK_CSV_IMPORT",
+            payload: {
+              bulkImportJobId: badJobId,
+              organizationId: orgBId,
+              r2ObjectKey: `imports/${orgBId}/${badJobId}.csv`,
+              actorId: superAdminId,
+            },
+          },
+        } as Job<BulkCsvJobData>,
+        "email\nx@y.com",
+      ),
+    ).rejects.toBeInstanceOf(UnrecoverableError);
+  });
+
+  it("OutboxDispatcher.stop() awaits an active dispatch cycle cleanly", async () => {
+    const dispatcher = new OutboxDispatcher(getPrisma(), `stop-test-${runId}`);
+    dispatcher.startPolling(15);
+    await new Promise((r) => setTimeout(r, 35));
+    await expect(dispatcher.stop(2000)).resolves.toBeUndefined();
   });
 });

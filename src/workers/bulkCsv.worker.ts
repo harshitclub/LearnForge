@@ -27,31 +27,79 @@ export async function processBulkCsvJob(
   job: Job<BulkCsvJobData>,
   csvOverride?: string,
 ): Promise<void> {
-  const { bulkImportJobId, organizationId, r2ObjectKey, actorId } = job.data.payload;
-  if (!bulkImportJobId || !organizationId || !r2ObjectKey) {
-    throw new UnrecoverableError("Invalid bulk CSV job payload");
+  const bulkImportJobId = job.data.payload?.bulkImportJobId;
+  if (!bulkImportJobId) {
+    throw new UnrecoverableError("Missing bulkImportJobId in job payload");
   }
 
-  await prisma.$transaction(async (tx) => {
+  // Verify persisted BulkImportJob & authorized creator from PostgreSQL
+  const verified = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
-    await tx.bulkImportJob.update({
+
+    const jobRecord = await tx.bulkImportJob.findUnique({
       where: { id: bulkImportJobId },
+    });
+    if (!jobRecord) {
+      throw new UnrecoverableError("BulkImportJob record not found");
+    }
+
+    const creator = await tx.user.findUnique({
+      where: { id: jobRecord.createdById },
+      select: { id: true, role: true, organizationId: true, status: true },
+    });
+    const isAuthorized =
+      creator &&
+      creator.status === "ACTIVE" &&
+      (creator.role === "SUPER_ADMIN" ||
+        (creator.role === "CLIENT_ADMIN" &&
+          creator.organizationId === jobRecord.organizationId));
+
+    if (!isAuthorized) {
+      await tx.bulkImportJob.update({
+        where: { id: jobRecord.id },
+        data: { status: "FAILED" },
+      });
+      throw new UnrecoverableError(
+        "BulkImportJob creator is missing, inactive, or unauthorized for organization",
+      );
+    }
+
+    await tx.bulkImportJob.update({
+      where: { id: jobRecord.id },
       data: { status: "PROCESSING" },
     });
+
+    const existingRows = await tx.bulkImportRow.findMany({
+      where: { jobId: jobRecord.id },
+      select: { rowNumber: true },
+    });
+
+    return {
+      organizationId: jobRecord.organizationId,
+      r2ObjectKey: jobRecord.r2ObjectKey,
+      actor: {
+        userId: creator.id,
+        organizationId: creator.organizationId,
+        role: creator.role,
+      },
+      processedRowNumbers: new Set(existingRows.map((r) => r.rowNumber)),
+    };
   });
 
-  const rawCsv = csvOverride ?? (await getStorageObjectText(r2ObjectKey));
+  const rawCsv = csvOverride ?? (await getStorageObjectText(verified.r2ObjectKey));
   const records = parse(rawCsv, {
     columns: true,
     skip_empty_lines: true,
     trim: true,
   }) as Array<Record<string, string>>;
 
-  let processedRows = 0;
-  let failedRows = 0;
-
   for (let idx = 0; idx < records.length; idx++) {
     const rowNumber = idx + 1;
+    // Resume safely: skip rows already persisted on a prior attempt
+    if (verified.processedRowNumbers.has(rowNumber)) {
+      continue;
+    }
+
     const rawEmail = records[idx]?.email ?? records[idx]?.Email ?? "";
     const email = normalizeEmail(rawEmail);
 
@@ -70,19 +118,11 @@ export async function processBulkCsvJob(
         });
         if (existingRow) return;
 
-        await inviteUserInTx(
-          tx,
-          {
-            userId: actorId,
-            organizationId,
-            role: "SUPER_ADMIN",
-          },
-          {
-            email: parsedEmail.data,
-            role: "EMPLOYEE",
-            organizationId,
-          },
-        );
+        await inviteUserInTx(tx, verified.actor, {
+          email: parsedEmail.data,
+          role: "EMPLOYEE",
+          organizationId: verified.organizationId,
+        });
 
         await tx.bulkImportRow.create({
           data: {
@@ -93,9 +133,7 @@ export async function processBulkCsvJob(
           },
         });
       });
-      processedRows++;
     } catch (err) {
-      failedRows++;
       const message = err instanceof Error ? err.message : "Failed to invite row";
       await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
@@ -114,15 +152,25 @@ export async function processBulkCsvJob(
     }
   }
 
+  // Derive final counts from persisted BulkImportRow records
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
+    const [invitedCount, failedCount] = await Promise.all([
+      tx.bulkImportRow.count({
+        where: { jobId: bulkImportJobId, status: "INVITED" },
+      }),
+      tx.bulkImportRow.count({
+        where: { jobId: bulkImportJobId, status: "FAILED" },
+      }),
+    ]);
+
     await tx.bulkImportJob.update({
       where: { id: bulkImportJobId },
       data: {
         totalRows: records.length,
-        processedRows,
-        failedRows,
-        status: failedRows > 0 ? "COMPLETED_WITH_ERRORS" : "COMPLETED",
+        processedRows: invitedCount,
+        failedRows: failedCount,
+        status: failedCount > 0 ? "COMPLETED_WITH_ERRORS" : "COMPLETED",
       },
     });
   });

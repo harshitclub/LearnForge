@@ -30,6 +30,7 @@ export class OutboxDispatcher {
   private readonly queues = new Map<string, Queue>();
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private activeDispatch: Promise<unknown> | null = null;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -168,18 +169,28 @@ export class OutboxDispatcher {
     this.timer = setInterval(() => {
       if (this.running) return;
       this.running = true;
-      void this.dispatchOnce()
+      const p = this.dispatchOnce()
         .catch((err) => console.error("Outbox dispatch error:", err))
         .finally(() => {
           this.running = false;
+          if (this.activeDispatch === p) {
+            this.activeDispatch = null;
+          }
         });
+      this.activeDispatch = p;
     }, intervalMs);
   }
 
-  async stop(): Promise<void> {
+  async stop(timeoutMs = 5000): Promise<void> {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.activeDispatch) {
+      await Promise.race([
+        this.activeDispatch,
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
     }
     await Promise.allSettled([...this.queues.values()].map((q) => q.close()));
     this.queues.clear();

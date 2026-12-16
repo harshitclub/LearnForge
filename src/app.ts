@@ -6,6 +6,7 @@ import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
 import {
+  jsonSchemaTransform,
   serializerCompiler,
   validatorCompiler,
   type ZodTypeProvider,
@@ -91,6 +92,30 @@ export function buildApp(): FastifyInstance {
     skipOnError: true,
   });
 
+  if (env.NODE_ENV !== "production") {
+    app.register(swagger, {
+      openapi: {
+        info: {
+          title: "Multi-Tenant B2B LMS API",
+          version: "1.0.0",
+        },
+        components: {
+          securitySchemes: {
+            bearerAuth: {
+              type: "http",
+              scheme: "bearer",
+              bearerFormat: "JWT",
+            },
+          },
+        },
+      },
+      transform: jsonSchemaTransform,
+    });
+    app.register(swaggerUi, {
+      routePrefix: "/docs",
+    });
+  }
+
   app.register(
     async (api) => {
       await api.register(authRoutes);
@@ -100,20 +125,6 @@ export function buildApp(): FastifyInstance {
     },
     { prefix: "/api/v1" },
   );
-
-  if (env.NODE_ENV !== "production") {
-    app.register(swagger, {
-      openapi: {
-        info: {
-          title: "Multi-Tenant B2B LMS API",
-          version: "1.0.0",
-        },
-      },
-    });
-    app.register(swaggerUi, {
-      routePrefix: "/docs",
-    });
-  }
 
   app.setErrorHandler((err, req, reply) => {
     if (err instanceof AppError) {
