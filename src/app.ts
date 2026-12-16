@@ -20,8 +20,11 @@ import { getRedisQueue } from "./infra/redisQueue.js";
 import { AppError } from "./shared/errors/AppError.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
 import { courseRoutes } from "./modules/courses/courses.routes.js";
+import { enrollmentRoutes } from "./modules/enrollments/enrollments.routes.js";
 import { organizationRoutes } from "./modules/organizations/organizations.routes.js";
+import { progressRoutes } from "./modules/progress/progress.routes.js";
 import { userRoutes } from "./modules/users/users.routes.js";
+import { videoRoutes } from "./modules/videos/videos.routes.js";
 
 export function buildApp(): FastifyInstance {
   const env = getEnv();
@@ -122,6 +125,9 @@ export function buildApp(): FastifyInstance {
       await api.register(organizationRoutes);
       await api.register(userRoutes);
       await api.register(courseRoutes);
+      await api.register(videoRoutes);
+      await api.register(enrollmentRoutes);
+      await api.register(progressRoutes);
     },
     { prefix: "/api/v1" },
   );

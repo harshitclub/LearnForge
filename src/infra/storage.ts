@@ -123,3 +123,22 @@ export async function getStorageObjectText(key: string): Promise<string> {
   }
   return res.Body.transformToString("utf-8");
 }
+
+export async function getStorageObjectByteRange(
+  key: string,
+  startByte: number,
+  endByte: number,
+): Promise<Uint8Array> {
+  const env = getEnv();
+  const res = await getInternalS3().send(
+    new GetObjectCommand({
+      Bucket: env.S3_BUCKET,
+      Key: key,
+      Range: `bytes=${startByte}-${endByte}`,
+    }),
+  );
+  if (!res.Body) {
+    throw new Error(`Empty object body for key ${key}`);
+  }
+  return res.Body.transformToByteArray();
+}

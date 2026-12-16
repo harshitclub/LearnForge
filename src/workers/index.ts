@@ -7,6 +7,7 @@ import { closeRedisQueue, getRedisQueue } from "../infra/redisQueue.js";
 import { OutboxDispatcher } from "../shared/outbox/dispatcher.js";
 import { createBulkCsvWorker } from "./bulkCsv.worker.js";
 import { createEmailWorker } from "./email.worker.js";
+import { flushDirtyProgressBatch } from "./progressFlush.worker.js";
 
 getEnv();
 
@@ -14,6 +15,7 @@ const workerId = `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
 let dispatcher: OutboxDispatcher | null = null;
 let emailWorker: ReturnType<typeof createEmailWorker> | null = null;
 let bulkCsvWorker: ReturnType<typeof createBulkCsvWorker> | null = null;
+let flushTimer: NodeJS.Timeout | null = null;
 
 async function startWorker() {
   const prisma = initWorkerPrisma();
@@ -28,11 +30,21 @@ async function startWorker() {
   emailWorker = createEmailWorker(prisma);
   bulkCsvWorker = createBulkCsvWorker(prisma);
 
+  flushTimer = setInterval(() => {
+    void flushDirtyProgressBatch(prisma, 50).catch((err) =>
+      console.error("Progress flush error:", err),
+    );
+  }, 15_000);
+
   console.log(`BullMQ workers + OutboxDispatcher started (${workerId}).`);
 }
 
 async function shutdown(signal: string) {
   console.log(`Worker shutting down on ${signal}...`);
+  if (flushTimer) {
+    clearInterval(flushTimer);
+    flushTimer = null;
+  }
   await Promise.allSettled([
     dispatcher?.stop(),
     emailWorker?.close(),
