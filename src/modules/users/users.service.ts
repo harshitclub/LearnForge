@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   encryptSensitiveText,
   generateRandomToken,
@@ -9,6 +10,7 @@ import {
   withTenantTx,
   type TxClient,
 } from "../../infra/prisma.js";
+import { putStorageObject } from "../../infra/storage.js";
 import {
   ConflictError,
   ForbiddenError,
@@ -219,4 +221,114 @@ export async function updateUserStatus(
 
   await invalidateUserAuthz(targetUserId);
   return updated;
+}
+
+export async function createBulkCsvImportJob(
+  actor: AuthenticatedActor,
+  input: {
+    organizationId?: string;
+    fileName: string;
+    csvContent: string;
+  },
+) {
+  const targetOrgId = resolveTenantContext(actor, input.organizationId);
+  const jobId = randomUUID();
+  const safeFile = input.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const r2ObjectKey = `imports/${targetOrgId}/${jobId}-${safeFile}`;
+
+  await putStorageObject({
+    key: r2ObjectKey,
+    body: input.csvContent,
+    contentType: "text/csv",
+  });
+
+  const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
+    actor.role === "SUPER_ADMIN"
+      ? withSuperAdminBypassTx(fn)
+      : withTenantTx(targetOrgId, fn);
+
+  const job = await runInTx(async (tx) => {
+    const created = await tx.bulkImportJob.create({
+      data: {
+        id: jobId,
+        organizationId: targetOrgId,
+        createdById: actor.userId,
+        r2ObjectKey,
+        status: "PENDING",
+      },
+    });
+
+    await writeOutboxEvent(tx, {
+      organizationId: targetOrgId,
+      eventType: "PROCESS_BULK_CSV_IMPORT",
+      payload: {
+        bulkImportJobId: created.id,
+        organizationId: targetOrgId,
+        r2ObjectKey,
+        actorId: actor.userId,
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        organizationId: targetOrgId,
+        actorId: actor.userId,
+        action: "BULK_CSV_IMPORT_QUEUED",
+        targetType: "BulkImportJob",
+        targetId: created.id,
+        metadata: { fileName: input.fileName, r2ObjectKey },
+      },
+    });
+
+    return created;
+  });
+
+  return {
+    id: job.id,
+    organizationId: job.organizationId,
+    status: job.status,
+    r2ObjectKey: job.r2ObjectKey,
+    createdAt: job.createdAt.toISOString(),
+  };
+}
+
+export async function getBulkCsvImportJob(
+  actor: AuthenticatedActor,
+  jobId: string,
+  organizationIdInput?: string,
+) {
+  const targetOrgId = resolveTenantContext(actor, organizationIdInput);
+  const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
+    actor.role === "SUPER_ADMIN"
+      ? withSuperAdminBypassTx(fn)
+      : withTenantTx(targetOrgId, fn);
+
+  const job = await runInTx((tx) =>
+    tx.bulkImportJob.findFirst({
+      where: { id: jobId, organizationId: targetOrgId },
+      include: {
+        rows: { orderBy: { rowNumber: "asc" } },
+      },
+    }),
+  );
+
+  if (!job) {
+    throw new NotFoundError("BULK_IMPORT_NOT_FOUND", "Bulk import job not found");
+  }
+
+  return {
+    id: job.id,
+    organizationId: job.organizationId,
+    status: job.status,
+    totalRows: job.totalRows,
+    processedRows: job.processedRows,
+    failedRows: job.failedRows,
+    createdAt: job.createdAt.toISOString(),
+    rows: job.rows.map((r) => ({
+      rowNumber: r.rowNumber,
+      email: r.email,
+      status: r.status,
+      error: r.error,
+    })),
+  };
 }

@@ -96,3 +96,30 @@ export async function deleteStorageObject(key: string) {
     new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: key }),
   );
 }
+
+export async function putStorageObject(params: {
+  key: string;
+  body: string | Uint8Array;
+  contentType: string;
+}) {
+  const env = getEnv();
+  return getInternalS3().send(
+    new PutObjectCommand({
+      Bucket: env.S3_BUCKET,
+      Key: params.key,
+      Body: params.body,
+      ContentType: params.contentType,
+    }),
+  );
+}
+
+export async function getStorageObjectText(key: string): Promise<string> {
+  const env = getEnv();
+  const res = await getInternalS3().send(
+    new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: key }),
+  );
+  if (!res.Body) {
+    throw new Error(`Empty object body for key ${key}`);
+  }
+  return res.Body.transformToString("utf-8");
+}

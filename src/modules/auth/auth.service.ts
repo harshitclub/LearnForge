@@ -21,11 +21,13 @@ import {
   UnauthorizedError,
 } from "../../shared/errors/AppError.js";
 import { writeOutboxEvent } from "../../shared/outbox/outbox.js";
+import { lockOrgAndCheckSeats } from "../organizations/seatAllocator.js";
 import { invalidateUserAuthz } from "./authzCache.js";
 
 const REFRESH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const REFRESH_GRACE_MS = 10_000;
 const RESET_TTL_MS = 60 * 60 * 1000;
+const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
 
 async function issueSessionTokens(params: {
   userId: string;
@@ -495,4 +497,238 @@ export async function resetPassword(rawToken: string, newPassword: string) {
   });
 
   await invalidateUserAuthz(userId);
+}
+
+export async function acceptInvite(input: {
+  token: string;
+  fullName: string;
+  password: string;
+}) {
+  const tokenHash = sha256Hex(input.token);
+  const passwordHash = await hashPassword(input.password);
+  const now = new Date();
+
+  const created = await withSuperAdminBypassTx(async (tx) => {
+    const invite = await tx.invitation.findUnique({
+      where: { tokenHash },
+    });
+    if (!invite || invite.status !== "PENDING" || invite.expiresAt <= now) {
+      throw new UnauthorizedError(
+        "INVITE_INVALID_OR_EXPIRED",
+        "Invitation is invalid or has expired",
+      );
+    }
+
+    // Lock Organization first to serialize with concurrent seat operations
+    await lockOrgAndCheckSeats(tx, invite.organizationId, 0);
+
+    const existingUser = await tx.user.findUnique({
+      where: { email: invite.email },
+      select: { id: true },
+    });
+    if (existingUser) {
+      throw new ConflictError("EMAIL_ALREADY_EXISTS", "Email is already registered");
+    }
+
+    const claimed = await tx.invitation.updateMany({
+      where: { id: invite.id, status: "PENDING" },
+      data: { status: "ACCEPTED", acceptedAt: now },
+    });
+    if (claimed.count !== 1) {
+      throw new ConflictError("INVITE_ALREADY_USED", "Invitation has already been accepted");
+    }
+
+    const user = await tx.user.create({
+      data: {
+        organizationId: invite.organizationId,
+        email: invite.email,
+        fullName: input.fullName,
+        passwordHash,
+        role: invite.role,
+        status: "ACTIVE",
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        organizationId: invite.organizationId,
+        actorId: user.id,
+        action: "INVITE_ACCEPTED",
+        targetType: "User",
+        targetId: user.id,
+        metadata: { email: user.email, role: user.role },
+      },
+    });
+
+    return user;
+  });
+
+  return issueSessionTokens({
+    userId: created.id,
+    organizationId: created.organizationId,
+    email: created.email,
+    fullName: created.fullName,
+    role: created.role,
+    tokenVersion: created.tokenVersion,
+  });
+}
+
+export async function signupWithDomain(input: {
+  email: string;
+  fullName: string;
+  password: string;
+}) {
+  const email = normalizeEmail(input.email);
+  const domain = email.split("@")[1] ?? "";
+  if (!domain) {
+    throw new ForbiddenError("DOMAIN_NOT_ALLOWED", "Invalid email domain");
+  }
+
+  const passwordHash = await hashPassword(input.password);
+  const rawToken = generateRandomToken(32);
+  const now = new Date();
+
+  await withSuperAdminBypassTx(async (tx) => {
+    const domainMatches = await tx.organizationDomain.findMany({
+      where: { domain },
+      select: { organizationId: true },
+    });
+    if (domainMatches.length === 0) {
+      throw new ForbiddenError(
+        "DOMAIN_NOT_ALLOWED",
+        "Your email domain is not authorized for self-signup",
+      );
+    }
+    if (domainMatches.length > 1) {
+      throw new ConflictError(
+        "DOMAIN_AMBIGUOUS",
+        "Email domain matches multiple organizations; use an invitation link",
+      );
+    }
+
+    const orgId = domainMatches[0]!.organizationId;
+
+    // Check if an active invitation exists for this email in the org (dedup seat)
+    const pendingInvite = await tx.invitation.findFirst({
+      where: {
+        organizationId: orgId,
+        email,
+        status: "PENDING",
+        expiresAt: { gt: now },
+      },
+      select: { id: true, role: true },
+    });
+
+    // Lock Organization row; consume 1 seat only if no active EMPLOYEE invite exists
+    const needsNewSeat = pendingInvite ? 0 : 1;
+    await lockOrgAndCheckSeats(tx, orgId, needsNewSeat);
+
+    const existingUser = await tx.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    if (existingUser) {
+      throw new ConflictError("EMAIL_ALREADY_EXISTS", "Email is already registered");
+    }
+
+    if (pendingInvite) {
+      await tx.invitation.update({
+        where: { id: pendingInvite.id },
+        data: { status: "ACCEPTED", acceptedAt: now },
+      });
+    }
+
+    const user = await tx.user.create({
+      data: {
+        organizationId: orgId,
+        email,
+        fullName: input.fullName,
+        passwordHash,
+        role: pendingInvite?.role ?? "EMPLOYEE",
+        status: "PENDING_VERIFICATION",
+      },
+    });
+
+    await tx.emailVerificationToken.create({
+      data: {
+        userId: user.id,
+        tokenHash: sha256Hex(rawToken),
+        expiresAt: new Date(Date.now() + VERIFY_TTL_MS),
+      },
+    });
+
+    await writeOutboxEvent(tx, {
+      organizationId: orgId,
+      eventType: "SEND_VERIFICATION_EMAIL",
+      payload: {
+        userId: user.id,
+        recipientEmail: email,
+        fullName: input.fullName,
+        encryptedToken: encryptSensitiveText(rawToken),
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        organizationId: orgId,
+        actorId: user.id,
+        action: "EMPLOYEE_SELF_SIGNUP",
+        targetType: "User",
+        targetId: user.id,
+        metadata: { email, deduplicatedInvite: Boolean(pendingInvite) },
+      },
+    });
+  });
+
+  return {
+    verificationRequired: true as const,
+    message: "Account created. Please check your email to verify your address.",
+  };
+}
+
+export async function verifyEmail(rawToken: string) {
+  const tokenHash = sha256Hex(rawToken);
+  const now = new Date();
+
+  const userId = await withSuperAdminBypassTx(async (tx) => {
+    const record = await tx.emailVerificationToken.findUnique({
+      where: { tokenHash },
+    });
+    if (!record || record.usedAt || record.expiresAt <= now) {
+      throw new UnauthorizedError(
+        "INVALID_VERIFICATION_TOKEN",
+        "Verification token is invalid or has expired",
+      );
+    }
+
+    const updatedToken = await tx.emailVerificationToken.updateMany({
+      where: { id: record.id, usedAt: null },
+      data: { usedAt: now },
+    });
+    if (updatedToken.count !== 1) {
+      throw new ConflictError("TOKEN_ALREADY_USED", "Verification token already used");
+    }
+
+    const user = await tx.user.update({
+      where: { id: record.userId },
+      data: {
+        status: "ACTIVE",
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        organizationId: user.organizationId,
+        actorId: user.id,
+        action: "EMAIL_VERIFIED",
+        targetType: "User",
+        targetId: user.id,
+      },
+    });
+
+    return user.id;
+  });
+
+  await invalidateUserAuthz(userId);
+  return { verified: true as const };
 }

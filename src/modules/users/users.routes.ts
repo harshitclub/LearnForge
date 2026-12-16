@@ -8,12 +8,18 @@ import {
 import { runWithIdempotencyTx } from "../../shared/plugins/idempotency.js";
 import { resolveTenantContext } from "../../shared/plugins/tenant.js";
 import {
+  bulkCsvUploadBodySchema,
   inviteResponseSchema,
   inviteUserBodySchema,
   updateUserStatusBodySchema,
   userIdParamsSchema,
 } from "./users.schemas.js";
-import { inviteUserInTx, updateUserStatus } from "./users.service.js";
+import {
+  createBulkCsvImportJob,
+  getBulkCsvImportJob,
+  inviteUserInTx,
+  updateUserStatus,
+} from "./users.service.js";
 
 export async function userRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
@@ -73,6 +79,72 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     },
     async (req) => {
       return updateUserStatus(req.actor!, req.params.id, req.body);
+    },
+  );
+
+  r.post(
+    "/users/bulk-csv",
+    {
+      preHandler: [
+        authenticateAuthoritative,
+        requireRole("SUPER_ADMIN", "CLIENT_ADMIN"),
+      ],
+      schema: {
+        body: bulkCsvUploadBodySchema,
+        response: {
+          202: z.object({
+            id: z.string().uuid(),
+            organizationId: z.string().uuid(),
+            status: z.enum(["PENDING", "PROCESSING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]),
+            r2ObjectKey: z.string(),
+            createdAt: z.string(),
+          }),
+        },
+      },
+    },
+    async (req, reply) => {
+      const created = await createBulkCsvImportJob(req.actor!, req.body);
+      return reply.status(202).send(created);
+    },
+  );
+
+  r.get(
+    "/users/bulk-csv/:jobId",
+    {
+      preHandler: [
+        authenticateAuthoritative,
+        requireRole("SUPER_ADMIN", "CLIENT_ADMIN"),
+      ],
+      schema: {
+        params: z.strictObject({ jobId: z.string().uuid() }),
+        querystring: z.strictObject({ organizationId: z.string().uuid().optional() }),
+        response: {
+          200: z.object({
+            id: z.string().uuid(),
+            organizationId: z.string().uuid(),
+            status: z.enum(["PENDING", "PROCESSING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]),
+            totalRows: z.number(),
+            processedRows: z.number(),
+            failedRows: z.number(),
+            createdAt: z.string(),
+            rows: z.array(
+              z.object({
+                rowNumber: z.number(),
+                email: z.string(),
+                status: z.string(),
+                error: z.string().nullable(),
+              }),
+            ),
+          }),
+        },
+      },
+    },
+    async (req) => {
+      return getBulkCsvImportJob(
+        req.actor!,
+        req.params.jobId,
+        req.query.organizationId,
+      );
     },
   );
 }

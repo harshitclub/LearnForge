@@ -18,6 +18,7 @@ import { getRedisCache } from "./infra/redisCache.js";
 import { getRedisQueue } from "./infra/redisQueue.js";
 import { AppError } from "./shared/errors/AppError.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
+import { courseRoutes } from "./modules/courses/courses.routes.js";
 import { organizationRoutes } from "./modules/organizations/organizations.routes.js";
 import { userRoutes } from "./modules/users/users.routes.js";
 
@@ -95,6 +96,7 @@ export function buildApp(): FastifyInstance {
       await api.register(authRoutes);
       await api.register(organizationRoutes);
       await api.register(userRoutes);
+      await api.register(courseRoutes);
     },
     { prefix: "/api/v1" },
   );

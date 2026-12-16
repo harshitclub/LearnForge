@@ -23,3 +23,14 @@ export const inviteResponseSchema = z.object({
   status: z.enum(["PENDING", "ACCEPTED", "EXPIRED", "CANCELLED"]),
   expiresAt: z.string(),
 });
+
+export const bulkCsvUploadBodySchema = z.strictObject({
+  organizationId: z.string().uuid().optional(),
+  fileName: z.string().trim().min(1).max(160),
+  csvContent: z.string().min(1).max(1_048_576),
+});
+
+export const bulkJobIdParamsSchema = z.strictObject({
+  jobId: z.string().uuid(),
+  organizationId: z.string().uuid().optional(),
+});

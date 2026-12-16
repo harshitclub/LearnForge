@@ -23,6 +23,22 @@ export const resetPasswordBodySchema = z.strictObject({
   newPassword: z.string().min(8).max(128),
 });
 
+export const acceptInviteBodySchema = z.strictObject({
+  token: z.string().min(16),
+  fullName: z.string().trim().min(2).max(120),
+  password: z.string().min(8).max(128),
+});
+
+export const signupBodySchema = z.strictObject({
+  email: z.string().trim().email(),
+  fullName: z.string().trim().min(2).max(120),
+  password: z.string().min(8).max(128),
+});
+
+export const verifyEmailBodySchema = z.strictObject({
+  token: z.string().min(16),
+});
+
 export const authSuccessResponseSchema = z.object({
   mfaRequired: z.literal(false).optional(),
   accessToken: z.string(),

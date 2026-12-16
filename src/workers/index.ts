@@ -1,9 +1,19 @@
+import { randomUUID } from "node:crypto";
 import { getEnv } from "../infra/env.js";
+import { closeMailer } from "../infra/mailer.js";
 import { closePrisma, initWorkerPrisma } from "../infra/prisma.js";
 import { closeRedisCache } from "../infra/redisCache.js";
 import { closeRedisQueue, getRedisQueue } from "../infra/redisQueue.js";
+import { OutboxDispatcher } from "../shared/outbox/dispatcher.js";
+import { createBulkCsvWorker } from "./bulkCsv.worker.js";
+import { createEmailWorker } from "./email.worker.js";
 
 getEnv();
+
+const workerId = `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
+let dispatcher: OutboxDispatcher | null = null;
+let emailWorker: ReturnType<typeof createEmailWorker> | null = null;
+let bulkCsvWorker: ReturnType<typeof createBulkCsvWorker> | null = null;
 
 async function startWorker() {
   const prisma = initWorkerPrisma();
@@ -11,12 +21,23 @@ async function startWorker() {
   const queueRedis = getRedisQueue();
   if (queueRedis.status === "wait") await queueRedis.connect();
   await queueRedis.ping();
-  console.log("BullMQ worker bootstrap ready (Day 1 skeleton).");
+
+  dispatcher = new OutboxDispatcher(prisma, workerId);
+  dispatcher.startPolling(2000);
+
+  emailWorker = createEmailWorker(prisma);
+  bulkCsvWorker = createBulkCsvWorker(prisma);
+
+  console.log(`BullMQ workers + OutboxDispatcher started (${workerId}).`);
 }
 
 async function shutdown(signal: string) {
   console.log(`Worker shutting down on ${signal}...`);
   await Promise.allSettled([
+    dispatcher?.stop(),
+    emailWorker?.close(),
+    bulkCsvWorker?.close(),
+    closeMailer(),
     closePrisma(),
     closeRedisCache(),
     closeRedisQueue(),

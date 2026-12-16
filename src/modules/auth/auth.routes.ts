@@ -9,6 +9,7 @@ import {
 } from "../../shared/plugins/auth.js";
 import { authRateLimitFallback } from "../../shared/plugins/rateLimitFallback.js";
 import {
+  acceptInviteBodySchema,
   authSuccessResponseSchema,
   forgotPasswordBodySchema,
   loginBodySchema,
@@ -16,8 +17,11 @@ import {
   mfaEnableBodySchema,
   mfaVerifyBodySchema,
   resetPasswordBodySchema,
+  signupBodySchema,
+  verifyEmailBodySchema,
 } from "./auth.schemas.js";
 import {
+  acceptInvite,
   enableMfa,
   loginUser,
   logoutRefreshToken,
@@ -25,6 +29,8 @@ import {
   resetPassword,
   rotateRefreshToken,
   setupMfa,
+  signupWithDomain,
+  verifyEmail,
   verifyMfaChallenge,
 } from "./auth.service.js";
 
@@ -202,6 +208,62 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     async (req) => {
       await resetPassword(req.body.token, req.body.newPassword);
       return { ok: true as const };
+    },
+  );
+
+  r.post(
+    "/auth/accept-invite",
+    {
+      config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+      preHandler: [authRateLimitFallback(10, 60_000)],
+      schema: {
+        body: acceptInviteBodySchema,
+        response: { 200: authSuccessResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      const session = await acceptInvite(req.body);
+      setRefreshCookie(reply, session.rawRefreshToken);
+      return {
+        accessToken: session.accessToken,
+        user: session.user,
+      };
+    },
+  );
+
+  r.post(
+    "/auth/signup",
+    {
+      config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+      preHandler: [authRateLimitFallback(10, 60_000)],
+      schema: {
+        body: signupBodySchema,
+        response: {
+          201: z.object({
+            verificationRequired: z.literal(true),
+            message: z.string(),
+          }),
+        },
+      },
+    },
+    async (req, reply) => {
+      const result = await signupWithDomain(req.body);
+      return reply.status(201).send(result);
+    },
+  );
+
+  r.post(
+    "/auth/verify-email",
+    {
+      config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+      preHandler: [authRateLimitFallback(10, 60_000)],
+      schema: {
+        body: verifyEmailBodySchema,
+        response: { 200: z.object({ verified: z.literal(true) }) },
+      },
+    },
+    async (req) => {
+      return verifyEmail(req.body.token);
     },
   );
 }
