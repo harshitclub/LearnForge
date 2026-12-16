@@ -18,7 +18,9 @@ import { getPrisma } from "./infra/prisma.js";
 import { getRedisCache } from "./infra/redisCache.js";
 import { getRedisQueue } from "./infra/redisQueue.js";
 import { AppError } from "./shared/errors/AppError.js";
+import { assessmentRoutes } from "./modules/assessments/assessments.routes.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
+import { certificateRoutes } from "./modules/certificates/certificates.routes.js";
 import { courseRoutes } from "./modules/courses/courses.routes.js";
 import { enrollmentRoutes } from "./modules/enrollments/enrollments.routes.js";
 import { organizationRoutes } from "./modules/organizations/organizations.routes.js";
@@ -128,6 +130,8 @@ export function buildApp(): FastifyInstance {
       await api.register(videoRoutes);
       await api.register(enrollmentRoutes);
       await api.register(progressRoutes);
+      await api.register(assessmentRoutes);
+      await api.register(certificateRoutes);
     },
     { prefix: "/api/v1" },
   );

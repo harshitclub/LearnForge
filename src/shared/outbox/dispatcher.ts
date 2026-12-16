@@ -4,6 +4,7 @@ import { getRedisQueue } from "../../infra/redisQueue.js";
 
 export const EMAIL_QUEUE_NAME = "email-delivery";
 export const BULK_CSV_QUEUE_NAME = "bulk-csv-import";
+export const CERTIFICATE_QUEUE_NAME = "certificate-generation";
 
 interface ClaimedOutboxRow {
   id: string;
@@ -21,6 +22,8 @@ function getQueueForEvent(eventType: string): string | null {
       return EMAIL_QUEUE_NAME;
     case "PROCESS_BULK_CSV_IMPORT":
       return BULK_CSV_QUEUE_NAME;
+    case "GENERATE_CERTIFICATE_PDF":
+      return CERTIFICATE_QUEUE_NAME;
     default:
       return null;
   }

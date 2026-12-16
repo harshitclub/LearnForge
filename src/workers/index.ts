@@ -6,6 +6,7 @@ import { closeRedisCache } from "../infra/redisCache.js";
 import { closeRedisQueue, getRedisQueue } from "../infra/redisQueue.js";
 import { OutboxDispatcher } from "../shared/outbox/dispatcher.js";
 import { createBulkCsvWorker } from "./bulkCsv.worker.js";
+import { createCertificateWorker } from "./certificate.worker.js";
 import { createEmailWorker } from "./email.worker.js";
 import { flushDirtyProgressBatch } from "./progressFlush.worker.js";
 
@@ -15,6 +16,7 @@ const workerId = `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
 let dispatcher: OutboxDispatcher | null = null;
 let emailWorker: ReturnType<typeof createEmailWorker> | null = null;
 let bulkCsvWorker: ReturnType<typeof createBulkCsvWorker> | null = null;
+let certificateWorker: ReturnType<typeof createCertificateWorker> | null = null;
 let flushTimer: NodeJS.Timeout | null = null;
 
 async function startWorker() {
@@ -29,6 +31,7 @@ async function startWorker() {
 
   emailWorker = createEmailWorker(prisma);
   bulkCsvWorker = createBulkCsvWorker(prisma);
+  certificateWorker = createCertificateWorker(prisma);
 
   flushTimer = setInterval(() => {
     void flushDirtyProgressBatch(prisma, 50).catch((err) =>
@@ -49,6 +52,7 @@ async function shutdown(signal: string) {
     dispatcher?.stop(),
     emailWorker?.close(),
     bulkCsvWorker?.close(),
+    certificateWorker?.close(),
     closeMailer(),
     closePrisma(),
     closeRedisCache(),
