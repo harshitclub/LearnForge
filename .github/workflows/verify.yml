@@ -2,10 +2,13 @@ name: Backend verification
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -14,3 +17,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify:local
+      - run: docker build -f docker/Dockerfile -t learnforge-backend:ci .
