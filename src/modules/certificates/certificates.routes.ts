@@ -1,11 +1,8 @@
+import { pageQuery } from "../../shared/pagination.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import {
-  authenticate,
-  authenticateAuthoritative,
-  requireRole,
-} from "../../shared/plugins/auth.js";
+import { authenticate, authenticateAuthoritative, requireRole } from "../../shared/plugins/auth.js";
 import {
   certificateIdParamsSchema,
   regenerateCertificateBodySchema,
@@ -20,13 +17,7 @@ import {
   verifyCertificatePublic,
 } from "./certificates.service.js";
 
-const certStatusEnum = z.enum([
-  "PENDING_GENERATION",
-  "GENERATING",
-  "ISSUED",
-  "FAILED",
-  "REVOKED",
-]);
+const certStatusEnum = z.enum(["PENDING_GENERATION", "GENERATING", "ISSUED", "FAILED", "REVOKED"]);
 
 export async function certificateRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
@@ -34,8 +25,9 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
   r.get(
     "/learn/certificates",
     {
-      preHandler: [authenticate],
+      preHandler: [authenticateAuthoritative],
       schema: {
+        querystring: pageQuery.extend({ id: z.string().uuid().optional() }),
         response: {
           200: z.array(
             z.object({
@@ -45,7 +37,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
               recipientName: z.string(),
               organizationName: z.string(),
               courseTitle: z.string(),
-              scorePercent: z.number(),
+              scorePercent: z.number().nullable(),
               issuedAt: z.string().nullable(),
               downloadUrl: z.string().url().nullable(),
             }),
@@ -54,7 +46,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return listLearnerCertificates(req.actor!);
+      return listLearnerCertificates(req.actor!, req.query);
     },
   );
 
@@ -63,6 +55,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
     {
       preHandler: [authenticate, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")],
       schema: {
+        querystring: pageQuery.extend({ organizationId: z.string().uuid().optional() }),
         response: {
           200: z.array(
             z.object({
@@ -73,7 +66,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
               recipientName: z.string(),
               organizationName: z.string(),
               courseTitle: z.string(),
-              scorePercent: z.number(),
+              scorePercent: z.number().nullable(),
               regenerationCount: z.number(),
               issuedAt: z.string().nullable(),
             }),
@@ -82,17 +75,14 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return listAdminCertificates(req.actor!);
+      return listAdminCertificates(req.actor!, req.query);
     },
   );
 
   r.post(
     "/certificates/:certificateId/regenerate",
     {
-      preHandler: [
-        authenticateAuthoritative,
-        requireRole("SUPER_ADMIN", "CLIENT_ADMIN"),
-      ],
+      preHandler: [authenticateAuthoritative, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")],
       schema: {
         params: certificateIdParamsSchema,
         body: regenerateCertificateBodySchema,
@@ -108,11 +98,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return regenerateCertificate(
-        req.actor!,
-        req.params.certificateId,
-        req.body,
-      );
+      return regenerateCertificate(req.actor!, req.params.certificateId, req.body);
     },
   );
 
@@ -134,11 +120,7 @@ export async function certificateRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return revokeCertificate(
-        req.actor!,
-        req.params.certificateId,
-        req.body.reason,
-      );
+      return revokeCertificate(req.actor!, req.params.certificateId, req.body.reason);
     },
   );
 

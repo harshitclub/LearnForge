@@ -21,8 +21,12 @@ import {
   resolveTenantContext,
   type AuthenticatedActor,
 } from "../../shared/plugins/tenant.js";
+import { enqueueVerification } from "../auth/auth.service.js";
 import { invalidateUserAuthz } from "../auth/authzCache.js";
-import { lockOrgAndCheckSeats } from "../organizations/seatAllocator.js";
+import {
+  lockActiveOrg,
+  lockOrgAndCheckSeats,
+} from "../organizations/seatAllocator.js";
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -154,16 +158,18 @@ export async function updateUserStatus(
   const updated = await runner(async (tx) => {
     const user = await tx.user.findFirst({
       where: { id: targetUserId, organizationId: targetOrgId },
-      select: { id: true, role: true, status: true },
+      select: {
+        id: true,
+        role: true,
+        status: true,
+        verificationRequired: true,
+      },
     });
     if (!user) {
       throw new NotFoundError("USER_NOT_FOUND", "User not found");
     }
 
-    if (
-      actor.role === "CLIENT_ADMIN" &&
-      user.role !== "EMPLOYEE"
-    ) {
+    if (actor.role === "CLIENT_ADMIN" && user.role !== "EMPLOYEE") {
       throw new ForbiddenError(
         "INSUFFICIENT_ROLE",
         "CLIENT_ADMIN can only manage EMPLOYEE accounts",
@@ -172,7 +178,7 @@ export async function updateUserStatus(
 
     if (
       input.status === "ACTIVE" &&
-      user.status === "PENDING_VERIFICATION"
+      (user.status === "PENDING_VERIFICATION" || user.verificationRequired)
     ) {
       throw new ConflictError(
         "EMAIL_NOT_VERIFIED",
@@ -188,17 +194,31 @@ export async function updateUserStatus(
       await lockOrgAndCheckSeats(tx, targetOrgId, 1);
     }
 
-    const res = await tx.user.update({
-      where: { id: targetUserId },
+    const [res] = await tx.user.updateManyAndReturn({
+      where: { id: targetUserId, status: user.status },
       data: {
         status: input.status,
+        verificationRequired:
+          user.verificationRequired || user.status === "PENDING_VERIFICATION",
         disabledAt: input.status === "DISABLED" ? new Date() : null,
         tokenVersion: { increment: 1 },
       },
       select: { id: true, organizationId: true, status: true, role: true },
     });
 
+    if (!res)
+      throw new ConflictError(
+        "ACCOUNT_CHANGED",
+        "Account status changed, refresh before retrying",
+      );
     if (input.status === "DISABLED") {
+      await tx.emailVerificationToken.deleteMany({
+        where: {
+          userId: targetUserId,
+          replacementEmail: { not: null },
+          usedAt: null,
+        },
+      });
       await tx.refreshToken.updateMany({
         where: { userId: targetUserId, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -296,6 +316,8 @@ export async function getBulkCsvImportJob(
   actor: AuthenticatedActor,
   jobId: string,
   organizationIdInput?: string,
+  afterRow = 0,
+  limit = 50,
 ) {
   const targetOrgId = resolveTenantContext(actor, organizationIdInput);
   const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
@@ -307,13 +329,20 @@ export async function getBulkCsvImportJob(
     tx.bulkImportJob.findFirst({
       where: { id: jobId, organizationId: targetOrgId },
       include: {
-        rows: { orderBy: { rowNumber: "asc" } },
+        rows: {
+          where: { rowNumber: { gt: afterRow } },
+          take: limit + 1,
+          orderBy: { rowNumber: "asc" },
+        },
       },
     }),
   );
 
   if (!job) {
-    throw new NotFoundError("BULK_IMPORT_NOT_FOUND", "Bulk import job not found");
+    throw new NotFoundError(
+      "BULK_IMPORT_NOT_FOUND",
+      "Bulk import job not found",
+    );
   }
 
   return {
@@ -324,11 +353,268 @@ export async function getBulkCsvImportJob(
     processedRows: job.processedRows,
     failedRows: job.failedRows,
     createdAt: job.createdAt.toISOString(),
-    rows: job.rows.map((r) => ({
+    nextRow: job.rows.length > limit ? job.rows[limit - 1]!.rowNumber : null,
+    rows: job.rows.slice(0, limit).map((r) => ({
       rowNumber: r.rowNumber,
       email: r.email,
       status: r.status,
       error: r.error,
     })),
   };
+}
+
+const userFields = {
+  id: true,
+  email: true,
+  fullName: true,
+  role: true,
+  status: true,
+  organizationId: true,
+  createdAt: true,
+} as const;
+export function getUserDetails(
+  actor: AuthenticatedActor,
+  id: string,
+  org?: string,
+) {
+  const organizationId = resolveTenantContext(actor, org);
+  return withTenantTx(organizationId, async (tx) => {
+    const user = await tx.user.findFirst({
+      where: { organizationId, id },
+      select: userFields,
+    });
+    if (!user) throw new NotFoundError("USER_NOT_FOUND", "User not found");
+    const pending = await tx.emailVerificationToken.findFirst({
+      where: {
+        userId: id,
+        replacementEmail: { not: null },
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { replacementEmail: true },
+    });
+    return { ...user, pendingEmail: pending?.replacementEmail ?? null };
+  });
+}
+
+export function updateUserProfile(
+  actor: AuthenticatedActor,
+  id: string,
+  input: { organizationId: string; fullName: string; email?: string },
+) {
+  const organizationId = resolveTenantContext(actor, input.organizationId);
+  return withTenantTx(organizationId, async (tx) => {
+    await lockActiveOrg(tx, organizationId);
+    const user = await tx.user.findFirst({
+      where: { organizationId, id },
+      select: userFields,
+    });
+    if (!user) throw new NotFoundError("USER_NOT_FOUND", "User not found");
+    if (
+      actor.userId === id ||
+      user.role === "SUPER_ADMIN" ||
+      (actor.role !== "SUPER_ADMIN" &&
+        (actor.role !== "CLIENT_ADMIN" || user.role !== "EMPLOYEE"))
+    ) {
+      throw new ForbiddenError(
+        "INSUFFICIENT_ROLE",
+        "You cannot edit this profile",
+      );
+    }
+    const changes: string[] = [];
+    if (input.email !== undefined) {
+      const email = normalizeEmail(input.email);
+      if (user.status !== "ACTIVE")
+        throw new ConflictError(
+          "ACCOUNT_INACTIVE",
+          "Only active accounts can change email",
+        );
+      const removed = await tx.emailVerificationToken.deleteMany({
+        where: { userId: id, replacementEmail: { not: null }, usedAt: null },
+      });
+      if (email !== user.email) {
+        if (
+          await tx.user.findUnique({ where: { email }, select: { id: true } })
+        )
+          throw new ConflictError(
+            "EMAIL_ALREADY_REGISTERED",
+            "Email address is already in use",
+          );
+        await enqueueVerification(
+          tx,
+          { ...user, fullName: input.fullName },
+          generateRandomToken(32),
+          email,
+        );
+        changes.push("email verification requested");
+      } else if (removed.count) changes.push("email change cancelled");
+    }
+    if (input.fullName !== user.fullName) changes.push("full name");
+    if (changes.length) {
+      const updated = await tx.user.updateMany({
+        where: { id, organizationId, status: user.status, email: user.email },
+        data: { fullName: input.fullName },
+      });
+      if (!updated.count)
+        throw new ConflictError(
+          "ACCOUNT_CHANGED",
+          "Reload the profile and retry",
+        );
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          actorId: actor.userId,
+          action: "USER_PROFILE_UPDATED",
+          targetType: "User",
+          targetId: id,
+          metadata: { changes },
+        },
+      });
+    }
+    return { id, changes };
+  });
+}
+
+export function listDirectory(
+  actor: AuthenticatedActor,
+  kind: "users" | "invitations" | "enrollments",
+  query: {
+    organizationId?: string;
+    cursor?: string;
+    limit: number;
+    overdue?: string;
+  },
+) {
+  const organizationId = resolveTenantContext(actor, query.organizationId);
+  return withTenantTx(organizationId, async (tx) => {
+    const page = {
+      take: query.limit + 1,
+      orderBy: { id: "asc" as const },
+      where: { organizationId, id: { gt: query.cursor } },
+    };
+    const rows =
+      kind === "users"
+        ? await tx.user.findMany({ ...page, select: userFields })
+        : kind === "invitations"
+          ? await tx.invitation.findMany({
+              ...page,
+              where: {
+                ...page.where,
+                status: "PENDING",
+                expiresAt: { gt: new Date() },
+              },
+              select: {
+                id: true,
+                email: true,
+                role: true,
+                status: true,
+                expiresAt: true,
+              },
+            })
+          : await tx.courseEnrollment.findMany({
+              ...page,
+              where: {
+                ...page.where,
+                ...(query.overdue
+                  ? { status: "ACTIVE" as const, dueAt: { lt: new Date() } }
+                  : {}),
+              },
+              select: {
+                id: true,
+                userId: true,
+                courseId: true,
+                courseVersionId: true,
+                status: true,
+                assignedAt: true,
+                mandatory: true,
+                dueAt: true,
+                batchId: true,
+                user: { select: { fullName: true, email: true, status: true } },
+                courseVersion: {
+                  select: {
+                    versionNumber: true,
+                    course: { select: { title: true } },
+                  },
+                },
+              },
+            });
+    return {
+      items: rows
+        .slice(0, query.limit)
+        .map((row) =>
+          "dueAt" in row
+            ? {
+                ...row,
+                overdue:
+                  row.status === "ACTIVE" &&
+                  !!row.dueAt &&
+                  row.dueAt < new Date(),
+              }
+            : row,
+        ),
+      nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null,
+    };
+  });
+}
+export function manageInvitation(
+  actor: AuthenticatedActor,
+  id: string,
+  org: string | undefined,
+  resend: boolean,
+) {
+  const organizationId = resolveTenantContext(actor, org);
+  return withTenantTx(organizationId, async (tx) => {
+    await lockActiveOrg(tx, organizationId);
+    const invite = await tx.invitation.findFirst({
+      where: {
+        id,
+        organizationId,
+        status: "PENDING",
+        expiresAt: { gt: new Date() },
+      },
+    });
+    if (!invite)
+      throw new NotFoundError("INVITATION_NOT_FOUND", "No active invitation");
+    if (actor.role === "CLIENT_ADMIN" && invite.role !== "EMPLOYEE")
+      throw new ForbiddenError(
+        "INSUFFICIENT_ROLE",
+        "Only employee invitations are allowed",
+      );
+    const token = generateRandomToken(32);
+    await tx.invitation.update({
+      where: { id },
+      data: resend
+        ? {
+            tokenHash: sha256Hex(token),
+            expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+          }
+        : { status: "CANCELLED" },
+    });
+    if (resend) {
+      const org = await tx.organization.findUniqueOrThrow({
+        where: { id: organizationId },
+      });
+      await writeOutboxEvent(tx, {
+        organizationId,
+        eventType: "SEND_INVITE_EMAIL",
+        payload: {
+          invitationId: id,
+          recipientEmail: invite.email,
+          role: invite.role,
+          organizationName: org.name,
+          encryptedToken: encryptSensitiveText(token),
+        },
+      });
+    }
+    await tx.auditLog.create({
+      data: {
+        organizationId,
+        actorId: actor.userId,
+        action: resend ? "INVITATION_RESENT" : "INVITATION_CANCELLED",
+        targetType: "Invitation",
+        targetId: id,
+      },
+    });
+    return { id, status: resend ? "PENDING" : "CANCELLED" };
+  });
 }

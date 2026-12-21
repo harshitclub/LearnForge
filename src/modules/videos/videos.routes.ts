@@ -63,11 +63,7 @@ export async function videoRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return confirmVideoUpload(
-        req.actor!,
-        req.params.videoId,
-        req.body.durationSeconds,
-      );
+      return confirmVideoUpload(req.actor!, req.params.videoId);
     },
   );
 

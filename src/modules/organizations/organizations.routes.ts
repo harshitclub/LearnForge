@@ -1,3 +1,5 @@
+import { domainRoutes } from "./domains.js";
+import { settingsRoutes } from "./settings.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -23,6 +25,8 @@ import {
 
 export async function organizationRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
+  await settingsRoutes(app);
+  await domainRoutes(app);
 
   r.post(
     "/organizations",

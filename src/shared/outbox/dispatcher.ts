@@ -14,8 +14,10 @@ interface ClaimedOutboxRow {
   attempts: number;
 }
 
-function getQueueForEvent(eventType: string): string | null {
+export function getQueueForEvent(eventType: string): string | null {
   switch (eventType) {
+    case "SEND_REMINDER_EMAIL":
+    case "SEND_CERTIFICATE_EMAIL":
     case "SEND_INVITE_EMAIL":
     case "SEND_VERIFICATION_EMAIL":
     case "SEND_PASSWORD_RESET_EMAIL":

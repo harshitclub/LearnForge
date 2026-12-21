@@ -1,3 +1,5 @@
+import { assignmentRoutes } from "./assignments.js";
+import { pageQuery } from "../../shared/pagination.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -12,13 +14,34 @@ import {
   revokeEnrollmentBodySchema,
 } from "./enrollments.schemas.js";
 import {
+  enrollmentOptions,
   enrollUserInCourse,
   listMyCourses,
   revokeEnrollment,
 } from "./enrollments.service.js";
 
 export async function enrollmentRoutes(app: FastifyInstance): Promise<void> {
+  assignmentRoutes(app);
   const r = app.withTypeProvider<ZodTypeProvider>();
+
+  r.get(
+    "/enrollments/options",
+    {
+      preHandler: [
+        authenticateAuthoritative,
+        requireRole("SUPER_ADMIN", "CLIENT_ADMIN"),
+      ],
+      schema: {
+        querystring: pageQuery.extend({
+          kind: z.enum(["employee", "course"]),
+          organizationId: z.string().uuid().optional(),
+          search: z.string().trim().max(160).optional(),
+          id: z.string().uuid().optional(),
+        }),
+      },
+    },
+    async (req) => enrollmentOptions(req.actor!, req.query),
+  );
 
   r.post(
     "/enrollments",
@@ -76,22 +99,39 @@ export async function enrollmentRoutes(app: FastifyInstance): Promise<void> {
   );
 
   r.get(
+    "/learn/courses/:courseId",
+    {
+      preHandler: [authenticate],
+      schema: { params: z.strictObject({ courseId: z.string().uuid() }) },
+    },
+    async (req) => (await listMyCourses(req.actor!, req.params.courseId))[0],
+  );
+  r.get(
     "/learn/courses",
     {
       preHandler: [authenticate],
       schema: {
+        querystring: pageQuery.extend({
+          overdue: z.literal("true").optional(),
+        }),
         response: {
           200: z.array(
             z.object({
+              status: z.enum(["ACTIVE", "COMPLETED", "REVOKED"]),
+              mandatory: z.boolean(),
+              dueAt: z.string().nullable(),
+              overdue: z.boolean(),
               enrollmentId: z.string().uuid(),
               courseId: z.string().uuid(),
               courseVersionId: z.string().uuid(),
               title: z.string(),
               description: z.string(),
+              versionNumber: z.number(),
+              hasAssessment: z.boolean(),
               isAssessmentUnlocked: z.boolean(),
               videos: z.array(
                 z.object({
-                  videoId: z.string().uuid(),
+                  moduleName:z.string(),videoId: z.string().uuid(),
                   title: z.string(),
                   orderIndex: z.number(),
                   durationSeconds: z.number(),
@@ -108,7 +148,7 @@ export async function enrollmentRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return listMyCourses(req.actor!);
+      return listMyCourses(req.actor!, undefined, req.query);
     },
   );
 }

@@ -1,27 +1,32 @@
+import { applyInvitation } from "../teams/directory.js";
+import { lockAccount } from "./session.js";
+import { brandOf, brandingFields } from "../organizations/branding.js";
 import { randomUUID } from "node:crypto";
-import { generateSecret, generateURI, verifySync } from "otplib";
 import {
-  decryptSensitiveText,
   encryptSensitiveText,
   generateRandomToken,
   hashPassword,
   normalizeEmail,
   sha256Hex,
   signAccessJwt,
-  signMfaChallengeJwt,
-  verifyMfaChallengeJwt,
   verifyPassword,
 } from "../../infra/crypto.js";
-import { withSuperAdminBypassTx } from "../../infra/prisma.js";
-import { getRedisCache } from "../../infra/redisCache.js";
+import {
+  type TxClient,
+  withTenantTx,
+  withSuperAdminBypassTx,
+} from "../../infra/prisma.js";
 import {
   ConflictError,
   ForbiddenError,
-  NotFoundError,
   UnauthorizedError,
 } from "../../shared/errors/AppError.js";
 import { writeOutboxEvent } from "../../shared/outbox/outbox.js";
-import { lockOrgAndCheckSeats } from "../organizations/seatAllocator.js";
+import {
+  lockActiveOrg,
+  checkSeats,
+  lockOrgAndCheckSeats,
+} from "../organizations/seatAllocator.js";
 import { invalidateUserAuthz } from "./authzCache.js";
 
 const REFRESH_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -36,17 +41,20 @@ async function issueSessionTokens(params: {
   fullName: string;
   role: "SUPER_ADMIN" | "CLIENT_ADMIN" | "EMPLOYEE";
   tokenVersion: number;
-  familyId?: string;
+  device: string;
 }) {
   const rawRefreshToken = generateRandomToken(48);
   const tokenHash = sha256Hex(rawRefreshToken);
-  const familyId = params.familyId ?? randomUUID();
+  const familyId = randomUUID();
 
   await withSuperAdminBypassTx(async (tx) => {
+    if ((await lockAccount(tx, params.userId)) !== params.tokenVersion)
+      throw new UnauthorizedError("TOKEN_REVOKED", "Sign in again.");
     await tx.refreshToken.create({
       data: {
         userId: params.userId,
         familyId,
+        device: params.device,
         tokenHash,
         expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
       },
@@ -58,6 +66,7 @@ async function issueSessionTokens(params: {
     orgId: params.organizationId,
     role: params.role,
     tv: params.tokenVersion,
+    sid: familyId,
   });
 
   return {
@@ -73,7 +82,11 @@ async function issueSessionTokens(params: {
   };
 }
 
-export async function loginUser(emailInput: string, password: string) {
+export async function loginUser(
+  emailInput: string,
+  password: string,
+  device = "Unknown browser",
+) {
   const email = normalizeEmail(emailInput);
 
   const user = await withSuperAdminBypassTx(async (tx) => {
@@ -84,12 +97,18 @@ export async function loginUser(emailInput: string, password: string) {
   });
 
   if (!user) {
-    throw new UnauthorizedError("INVALID_CREDENTIALS", "Invalid email or password");
+    throw new UnauthorizedError(
+      "INVALID_CREDENTIALS",
+      "Invalid email or password",
+    );
   }
 
   const valid = await verifyPassword(user.passwordHash, password);
   if (!valid) {
-    throw new UnauthorizedError("INVALID_CREDENTIALS", "Invalid email or password");
+    throw new UnauthorizedError(
+      "INVALID_CREDENTIALS",
+      "Invalid email or password",
+    );
   }
 
   if (user.status !== "ACTIVE") {
@@ -100,202 +119,6 @@ export async function loginUser(emailInput: string, password: string) {
     throw new ForbiddenError("ORG_SUSPENDED", "Organization is suspended");
   }
 
-  if (user.role === "SUPER_ADMIN" && user.mfaEnabled) {
-    const challenge = signMfaChallengeJwt(user.id);
-    try {
-      const redis = getRedisCache();
-      if (redis.status === "wait") await redis.connect();
-      await redis.set(`v1:mfa:jti:${challenge.jti}`, user.id, "EX", 300);
-    } catch {
-      // If Redis is unavailable, fail securely on MFA challenge issuance
-      throw new ForbiddenError(
-        "MFA_SERVICE_UNAVAILABLE",
-        "MFA verification service temporarily unavailable",
-      );
-    }
-    return {
-      mfaRequired: true as const,
-      mfaChallengeToken: challenge.token,
-      rawRefreshToken: null,
-    };
-  }
-
-  const mfaPending = user.role === "SUPER_ADMIN" && !user.mfaEnabled;
-
-  const session = await issueSessionTokens({
-    userId: user.id,
-    organizationId: user.organizationId,
-    email: user.email,
-    fullName: user.fullName,
-    role: user.role,
-    tokenVersion: user.tokenVersion,
-  });
-
-  if (mfaPending) {
-    return {
-      mfaRequired: false as const,
-      accessToken: signAccessJwt({
-        sub: user.id,
-        orgId: user.organizationId,
-        role: user.role,
-        tv: user.tokenVersion,
-        mfaPending: true,
-      }),
-      user: session.user,
-      rawRefreshToken: null,
-    };
-  }
-
-  return {
-    mfaRequired: false as const,
-    accessToken: session.accessToken,
-    user: session.user,
-    rawRefreshToken: session.rawRefreshToken,
-  };
-}
-
-export async function setupMfa(userId: string) {
-  const user = await withSuperAdminBypassTx(async (tx) => {
-    return tx.user.findUnique({
-      where: { id: userId },
-      select: { id: true, email: true, role: true, mfaEnabled: true },
-    });
-  });
-
-  if (!user || user.role !== "SUPER_ADMIN") {
-    throw new ForbiddenError("INSUFFICIENT_ROLE", "MFA setup is for SUPER_ADMIN");
-  }
-  if (user.mfaEnabled) {
-    throw new ConflictError("MFA_ALREADY_ENABLED", "MFA is already enabled");
-  }
-
-  const secret = generateSecret();
-  const otpauthUri = generateURI({
-    issuer: "LearnForge LMS",
-    label: user.email,
-    secret,
-  });
-
-  await withSuperAdminBypassTx(async (tx) => {
-    await tx.user.update({
-      where: { id: user.id },
-      data: { mfaSecretEnc: encryptSensitiveText(secret) },
-    });
-  });
-
-  return { secret, otpauthUri };
-}
-
-export async function enableMfa(userId: string, code: string) {
-  const recoveryCodes: string[] = [];
-
-  await withSuperAdminBypassTx(async (tx) => {
-    const user = await tx.user.findUnique({
-      where: { id: userId },
-      select: { id: true, mfaSecretEnc: true, mfaEnabled: true },
-    });
-    if (!user?.mfaSecretEnc) {
-      throw new NotFoundError("MFA_NOT_INITIALIZED", "Run MFA setup first");
-    }
-    if (user.mfaEnabled) {
-      throw new ConflictError("MFA_ALREADY_ENABLED", "MFA is already enabled");
-    }
-
-    const secret = decryptSensitiveText(user.mfaSecretEnc);
-    const result = verifySync({ secret, token: code });
-    if (!result.valid) {
-      throw new UnauthorizedError("INVALID_MFA_CODE", "Invalid TOTP code");
-    }
-
-    await tx.mfaRecoveryCode.deleteMany({ where: { userId } });
-    for (let i = 0; i < 8; i++) {
-      const raw = generateRandomToken(9);
-      recoveryCodes.push(raw);
-    }
-
-    await tx.mfaRecoveryCode.createMany({
-      data: recoveryCodes.map((raw) => ({
-        userId,
-        codeHash: sha256Hex(raw),
-      })),
-    });
-
-    await tx.user.update({
-      where: { id: userId },
-      data: { mfaEnabled: true },
-    });
-  });
-
-  await invalidateUserAuthz(userId);
-  return { mfaEnabled: true, recoveryCodes };
-}
-
-export async function verifyMfaChallenge(
-  mfaChallengeToken: string,
-  code: string,
-) {
-  let challenge;
-  try {
-    challenge = verifyMfaChallengeJwt(mfaChallengeToken);
-  } catch {
-    throw new UnauthorizedError("INVALID_MFA_TOKEN", "Invalid or expired MFA challenge");
-  }
-
-  // Enforce single-use MFA challenge token via atomic Redis DEL
-  try {
-    const redis = getRedisCache();
-    if (redis.status === "wait") await redis.connect();
-    const deleted = await redis.del(`v1:mfa:jti:${challenge.jti}`);
-    if (deleted !== 1) {
-      throw new UnauthorizedError(
-        "MFA_TOKEN_ALREADY_USED",
-        "MFA challenge token has already been used or expired",
-      );
-    }
-  } catch (err) {
-    if (err instanceof UnauthorizedError) throw err;
-    throw new ForbiddenError(
-      "MFA_SERVICE_UNAVAILABLE",
-      "MFA verification service temporarily unavailable",
-    );
-  }
-
-  const user = await withSuperAdminBypassTx(async (tx) => {
-    const u = await tx.user.findUnique({
-      where: { id: challenge.sub },
-      include: { organization: { select: { status: true } } },
-    });
-    if (!u || !u.mfaEnabled || !u.mfaSecretEnc) {
-      throw new UnauthorizedError("MFA_NOT_ENABLED", "MFA is not enabled");
-    }
-    if (u.status !== "ACTIVE" || u.organization.status !== "ACTIVE") {
-      throw new ForbiddenError("ACCOUNT_INACTIVE", "Account or organization inactive");
-    }
-
-    const secret = decryptSensitiveText(u.mfaSecretEnc);
-    let totpValid = false;
-    if (/^\d{6}$/.test(code)) {
-      try {
-        totpValid = verifySync({ secret, token: code }).valid;
-      } catch {
-        totpValid = false;
-      }
-    }
-
-    if (!totpValid) {
-      const codeHash = sha256Hex(code);
-      const consumed = await tx.mfaRecoveryCode.updateMany({
-        where: { userId: u.id, codeHash, usedAt: null },
-        data: { usedAt: new Date() },
-      });
-      if (consumed.count !== 1) {
-        throw new UnauthorizedError("INVALID_MFA_CODE", "Invalid MFA code");
-      }
-    }
-
-    return u;
-  });
-
   return issueSessionTokens({
     userId: user.id,
     organizationId: user.organizationId,
@@ -303,6 +126,7 @@ export async function verifyMfaChallenge(
     fullName: user.fullName,
     role: user.role,
     tokenVersion: user.tokenVersion,
+    device,
   });
 }
 
@@ -310,17 +134,28 @@ export async function rotateRefreshToken(rawToken: string) {
   const tokenHash = sha256Hex(rawToken);
 
   const result = await withSuperAdminBypassTx(async (tx) => {
+    const owner = await tx.refreshToken.findUnique({
+      where: { tokenHash },
+      select: { userId: true },
+    });
+    if (!owner)
+      throw new UnauthorizedError(
+        "INVALID_REFRESH_TOKEN",
+        "Invalid refresh token",
+      );
+    await lockAccount(tx, owner.userId);
     const rows = await tx.$queryRaw<
       Array<{
         id: string;
         user_id: string;
         family_id: string;
+        device: string;
         used_at: Date | null;
         revoked_at: Date | null;
         expires_at: Date;
       }>
     >`
-      SELECT id, user_id, family_id, used_at, revoked_at, expires_at
+      SELECT id, user_id, family_id, device, used_at, revoked_at, expires_at
       FROM "RefreshToken"
       WHERE token_hash = ${tokenHash}
       FOR UPDATE
@@ -328,11 +163,17 @@ export async function rotateRefreshToken(rawToken: string) {
 
     const existing = rows[0];
     if (!existing) {
-      throw new UnauthorizedError("INVALID_REFRESH_TOKEN", "Invalid refresh token");
+      throw new UnauthorizedError(
+        "INVALID_REFRESH_TOKEN",
+        "Invalid refresh token",
+      );
     }
 
     if (existing.revoked_at || existing.expires_at < new Date()) {
-      throw new UnauthorizedError("REFRESH_TOKEN_EXPIRED", "Refresh token expired or revoked");
+      throw new UnauthorizedError(
+        "REFRESH_TOKEN_EXPIRED",
+        "Refresh token expired or revoked",
+      );
     }
 
     // Concurrent refresh protection vs replay detection
@@ -357,7 +198,11 @@ export async function rotateRefreshToken(rawToken: string) {
       include: { organization: { select: { status: true } } },
     });
 
-    if (!user || user.status !== "ACTIVE" || user.organization.status !== "ACTIVE") {
+    if (
+      !user ||
+      user.status !== "ACTIVE" ||
+      user.organization.status !== "ACTIVE"
+    ) {
       await tx.refreshToken.updateMany({
         where: { familyId: existing.family_id, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -370,6 +215,7 @@ export async function rotateRefreshToken(rawToken: string) {
       data: {
         userId: user.id,
         familyId: existing.family_id,
+        device: existing.device,
         tokenHash: sha256Hex(nextRawToken),
         expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
       },
@@ -385,6 +231,7 @@ export async function rotateRefreshToken(rawToken: string) {
       orgId: user.organizationId,
       role: user.role,
       tv: user.tokenVersion,
+      sid: existing.family_id,
     });
 
     return {
@@ -409,7 +256,10 @@ export async function rotateRefreshToken(rawToken: string) {
     );
   }
   if (result.accountInactive) {
-    throw new ForbiddenError("ACCOUNT_INACTIVE", "Account or organization inactive");
+    throw new ForbiddenError(
+      "ACCOUNT_INACTIVE",
+      "Account or organization inactive",
+    );
   }
 
   return result;
@@ -421,9 +271,10 @@ export async function logoutRefreshToken(rawToken?: string) {
   await withSuperAdminBypassTx(async (tx) => {
     const existing = await tx.refreshToken.findUnique({
       where: { tokenHash },
-      select: { familyId: true },
+      select: { familyId: true, userId: true },
     });
     if (existing) {
+      await lockAccount(tx, existing.userId);
       await tx.refreshToken.updateMany({
         where: { familyId: existing.familyId, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -443,6 +294,11 @@ export async function requestPasswordReset(emailInput: string) {
     });
     if (!user || user.status !== "ACTIVE") return;
 
+    // Serialize reset issuance with verification of a replacement address.
+    const current = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM "User" WHERE id = ${user.id}::uuid AND email = ${email} AND status = 'ACTIVE' FOR UPDATE`;
+    if (!current.length) return;
     await tx.passwordResetToken.create({
       data: {
         userId: user.id,
@@ -472,14 +328,23 @@ export async function resetPassword(rawToken: string, newPassword: string) {
       where: { tokenHash },
     });
     if (!record || record.usedAt || record.expiresAt < new Date()) {
-      throw new UnauthorizedError("INVALID_RESET_TOKEN", "Invalid or expired reset token");
+      throw new UnauthorizedError(
+        "INVALID_RESET_TOKEN",
+        "Invalid or expired reset token",
+      );
     }
 
-    await tx.passwordResetToken.update({
-      where: { id: record.id },
+    await lockAccount(tx, record.userId);
+    const claim = await tx.passwordResetToken.updateMany({
+      where: { id: record.id, usedAt: null, expiresAt: { gt: new Date() } },
       data: { usedAt: new Date() },
     });
 
+    if (claim.count !== 1)
+      throw new UnauthorizedError(
+        "INVALID_RESET_TOKEN",
+        "Invalid or expired reset token",
+      );
     await tx.user.update({
       where: { id: record.userId },
       data: {
@@ -499,11 +364,14 @@ export async function resetPassword(rawToken: string, newPassword: string) {
   await invalidateUserAuthz(userId);
 }
 
-export async function acceptInvite(input: {
-  token: string;
-  fullName: string;
-  password: string;
-}) {
+export async function acceptInvite(
+  input: {
+    token: string;
+    fullName: string;
+    password: string;
+  },
+  device = "Unknown browser",
+) {
   const tokenHash = sha256Hex(input.token);
   const passwordHash = await hashPassword(input.password);
   const now = new Date();
@@ -527,15 +395,26 @@ export async function acceptInvite(input: {
       select: { id: true },
     });
     if (existingUser) {
-      throw new ConflictError("EMAIL_ALREADY_EXISTS", "Email is already registered");
+      throw new ConflictError(
+        "EMAIL_ALREADY_EXISTS",
+        "Email is already registered",
+      );
     }
 
     const claimed = await tx.invitation.updateMany({
-      where: { id: invite.id, status: "PENDING" },
+      where: {
+        id: invite.id,
+        tokenHash,
+        status: "PENDING",
+        expiresAt: { gt: new Date() },
+      },
       data: { status: "ACCEPTED", acceptedAt: now },
     });
     if (claimed.count !== 1) {
-      throw new ConflictError("INVITE_ALREADY_USED", "Invitation has already been accepted");
+      throw new ConflictError(
+        "INVITE_ALREADY_USED",
+        "Invitation has already been accepted",
+      );
     }
 
     const user = await tx.user.create({
@@ -549,6 +428,7 @@ export async function acceptInvite(input: {
       },
     });
 
+    await applyInvitation(tx, user.id, invite);
     await tx.auditLog.create({
       data: {
         organizationId: invite.organizationId,
@@ -570,6 +450,7 @@ export async function acceptInvite(input: {
     fullName: created.fullName,
     role: created.role,
     tokenVersion: created.tokenVersion,
+    device,
   });
 }
 
@@ -609,26 +490,47 @@ export async function signupWithDomain(input: {
     const orgId = domainMatches[0]!.organizationId;
 
     // Check if an active invitation exists for this email in the org (dedup seat)
+    const org = await lockActiveOrg(tx, orgId);
+    // Removal and signup serialize on the same organization lock.
+    if (
+      !(await tx.organizationDomain.findFirst({
+        where: { organizationId: orgId, domain },
+      }))
+    ) {
+      throw new ForbiddenError(
+        "DOMAIN_NOT_ALLOWED",
+        "Your email domain is not authorized for self-signup",
+      );
+    }
     const pendingInvite = await tx.invitation.findFirst({
       where: {
         organizationId: orgId,
         email,
         status: "PENDING",
-        expiresAt: { gt: now },
+        expiresAt: { gt: new Date() },
       },
-      select: { id: true, role: true },
+      select: {
+        id: true,
+        role: true,
+        organizationId: true,
+        departmentId: true,
+        teamId: true,
+      },
     });
 
     // Lock Organization row; consume 1 seat only if no active EMPLOYEE invite exists
     const needsNewSeat = pendingInvite ? 0 : 1;
-    await lockOrgAndCheckSeats(tx, orgId, needsNewSeat);
+    await checkSeats(tx, org, needsNewSeat);
 
     const existingUser = await tx.user.findUnique({
       where: { email },
       select: { id: true },
     });
     if (existingUser) {
-      throw new ConflictError("EMAIL_ALREADY_EXISTS", "Email is already registered");
+      throw new ConflictError(
+        "EMAIL_ALREADY_EXISTS",
+        "Email is already registered",
+      );
     }
 
     if (pendingInvite) {
@@ -646,28 +548,12 @@ export async function signupWithDomain(input: {
         passwordHash,
         role: pendingInvite?.role ?? "EMPLOYEE",
         status: "PENDING_VERIFICATION",
+        verificationRequired: true,
       },
     });
 
-    await tx.emailVerificationToken.create({
-      data: {
-        userId: user.id,
-        tokenHash: sha256Hex(rawToken),
-        expiresAt: new Date(Date.now() + VERIFY_TTL_MS),
-      },
-    });
-
-    await writeOutboxEvent(tx, {
-      organizationId: orgId,
-      eventType: "SEND_VERIFICATION_EMAIL",
-      payload: {
-        userId: user.id,
-        recipientEmail: email,
-        fullName: input.fullName,
-        encryptedToken: encryptSensitiveText(rawToken),
-      },
-    });
-
+    if (pendingInvite) await applyInvitation(tx, user.id, pendingInvite);
+    await enqueueVerification(tx, user, rawToken);
     await tx.auditLog.create({
       data: {
         organizationId: orgId,
@@ -686,6 +572,88 @@ export async function signupWithDomain(input: {
   };
 }
 
+export async function enqueueVerification(
+  tx: TxClient,
+  user: { id: string; organizationId: string; email: string; fullName: string },
+  rawToken: string,
+  replacementEmail: string | null = null,
+) {
+  const { organizationId: orgId } = user;
+  const email = replacementEmail ?? user.email;
+  await tx.emailVerificationToken.create({
+    data: {
+      userId: user.id,
+      tokenHash: sha256Hex(rawToken),
+      replacementEmail,
+      expiresAt: new Date(Date.now() + VERIFY_TTL_MS),
+    },
+  });
+
+  await writeOutboxEvent(tx, {
+    organizationId: orgId,
+    eventType: "SEND_VERIFICATION_EMAIL",
+    payload: {
+      userId: user.id,
+      recipientEmail: email,
+      fullName: user.fullName,
+      encryptedToken: encryptSensitiveText(rawToken),
+    },
+  });
+}
+export async function getProfile(actor: {
+  organizationId: string;
+  userId: string;
+}) {
+  const { organization, ...profile } = await withTenantTx(
+    actor.organizationId,
+    (tx) =>
+      tx.user.findUniqueOrThrow({
+        where: { id: actor.userId },
+        select: {
+          id: true,
+          organizationId: true,
+          email: true,
+          fullName: true,
+          role: true,
+          trainingAnnouncements: true,
+          organization: { select: brandingFields },
+        },
+      }),
+  );
+  return {
+    ...profile,
+    branding: profile.role === "SUPER_ADMIN" ? null : brandOf(organization),
+  };
+}
+export async function resendVerification(email: string) {
+  await withSuperAdminBypassTx(async (tx) => {
+    const user = await tx.user.findUnique({
+      where: { email: normalizeEmail(email) },
+    });
+    if (user?.status !== "PENDING_VERIFICATION") return;
+    await enqueueVerification(tx, user, generateRandomToken(32));
+  });
+  return { message: "If verification is pending, check your email." };
+}
+export async function cleanupPendingSignups() {
+  return withSuperAdminBypassTx(async (tx) => {
+    const cutoff = new Date(Date.now() - 7 * 86400000);
+    const removed = await tx.$queryRaw<
+      Array<{ id: string }>
+    >`DELETE FROM "User" WHERE status = 'PENDING_VERIFICATION' AND created_at < ${cutoff} RETURNING id`;
+    await tx.emailVerificationToken.deleteMany({
+      where: {
+        OR: [
+          { userId: { in: removed.map((r) => r.id) } },
+          { expiresAt: { lt: cutoff } },
+        ],
+      },
+    });
+    await tx.idempotencyRecord.deleteMany({
+      where: { expiresAt: { lt: new Date() } },
+    });
+  });
+}
 export async function verifyEmail(rawToken: string) {
   const tokenHash = sha256Hex(rawToken);
   const now = new Date();
@@ -706,14 +674,72 @@ export async function verifyEmail(rawToken: string) {
       data: { usedAt: now },
     });
     if (updatedToken.count !== 1) {
-      throw new ConflictError("TOKEN_ALREADY_USED", "Verification token already used");
+      throw new ConflictError(
+        "TOKEN_ALREADY_USED",
+        "Verification token already used",
+      );
     }
 
-    const user = await tx.user.update({
+    if (record.replacementEmail) {
+      const changed = await tx.user
+        .updateMany({
+          where: {
+            id: record.userId,
+            status: "ACTIVE",
+            role: { in: ["EMPLOYEE", "CLIENT_ADMIN"] },
+          },
+          data: {
+            email: record.replacementEmail,
+            tokenVersion: { increment: 1 },
+          },
+        })
+        .catch((err: unknown) => {
+          if (err instanceof Error && "code" in err && err.code === "P2002")
+            throw new ConflictError(
+              "EMAIL_ALREADY_REGISTERED",
+              "Email address is already in use",
+            );
+          throw err;
+        });
+      if (!changed.count)
+        throw new ConflictError(
+          "ACCOUNT_CHANGED",
+          "Account is no longer active",
+        );
+      const user = await tx.user.findUniqueOrThrow({
+        where: { id: record.userId },
+      });
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      await tx.passwordResetToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: now },
+      });
+      await tx.auditLog.create({
+        data: {
+          organizationId: user.organizationId,
+          actorId: user.id,
+          action: "EMAIL_CHANGE_VERIFIED",
+          targetType: "User",
+          targetId: user.id,
+        },
+      });
+      return user.id;
+    }
+
+    const activated = await tx.user.updateMany({
+      where: { id: record.userId, status: "PENDING_VERIFICATION" },
+      data: { status: "ACTIVE", verificationRequired: false },
+    });
+    if (!activated.count)
+      throw new ConflictError(
+        "VERIFICATION_UNAVAILABLE",
+        "Account is no longer pending verification",
+      );
+    const user = await tx.user.findUniqueOrThrow({
       where: { id: record.userId },
-      data: {
-        status: "ACTIVE",
-      },
     });
 
     await tx.auditLog.create({

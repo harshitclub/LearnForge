@@ -1,3 +1,4 @@
+import { shutdown } from "./lifecycle.js";
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { Writable } from "node:stream";
@@ -5,14 +6,9 @@ import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp, PINO_REDACT_PATHS } from "../src/app.js";
 import { hashPassword, signAccessJwt } from "../src/infra/crypto.js";
-import {
-  closePrisma,
-  withSuperAdminBypassTx,
-} from "../src/infra/prisma.js";
-import { closeRedisCache } from "../src/infra/redisCache.js";
-import { closeRedisQueue } from "../src/infra/redisQueue.js";
+import { withSuperAdminBypassTx } from "../src/infra/prisma.js";
 
-describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Redaction & Graceful Drain", () => {
+describe("Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Redaction & Graceful Drain", () => {
   const runId = randomUUID().slice(0, 8);
   const orgAId = randomUUID();
   const orgBId = randomUUID();
@@ -27,8 +23,18 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
     await withSuperAdminBypassTx(async (tx) => {
       await tx.organization.createMany({
         data: [
-          { id: orgAId, name: "Org A D6", slug: `orga-d6-${runId}`, maxEmployees: 10 },
-          { id: orgBId, name: "Org B D6", slug: `orgb-d6-${runId}`, maxEmployees: 10 },
+          {
+            id: orgAId,
+            name: "Org A D6",
+            slug: `orga-d6-${runId}`,
+            maxEmployees: 10,
+          },
+          {
+            id: orgBId,
+            name: "Org B D6",
+            slug: `orgb-d6-${runId}`,
+            maxEmployees: 10,
+          },
         ],
       });
 
@@ -99,10 +105,7 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
   });
 
   afterAll(async () => {
-    await app.close();
-    await closePrisma();
-    await closeRedisCache();
-    await closeRedisQueue();
+    await shutdown(app);
   });
 
   it("Enforces tenant isolation on org overview reporting and cursor-paginated AuditLog", async () => {
@@ -154,6 +157,38 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
     expect(crossAuditRes.statusCode).toBe(403);
   });
 
+  it("restricts learner reports and platform totals by organization and role", async () => {
+    const request = (path: string, token = clientAdminAToken) =>
+      app.inject({
+        method: "GET",
+        url: "/api/v1/reports/" + path,
+        headers: { authorization: "Bearer " + token },
+      });
+    expect((await request("platform")).statusCode).toBe(403);
+    expect((await request("organizations")).statusCode).toBe(403);
+    expect(
+      (await request("progress?organizationId=" + orgBId)).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await request(
+          "progress?from=2026-05-01T00:00:00Z&until=2026-01-01T00:00:00Z",
+        )
+      ).statusCode,
+    ).toBe(400);
+    expect((await request("progress")).json()).toEqual({
+      items: [],
+      nextCursor: null,
+    });
+    const employee = signAccessJwt({
+      sub: employeeAId,
+      orgId: orgAId,
+      role: "EMPLOYEE",
+      tv: 1,
+    });
+    expect((await request("progress", employee)).statusCode).toBe(403);
+  });
+
   it("Prometheus /metrics exposes outbox & progress-buffer gauges with bounded labels only", async () => {
     const res = await app.inject({
       method: "GET",
@@ -173,7 +208,7 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
     expect(body).not.toMatch(/request_id=/);
   });
 
-  it("Pino redaction masks passwords, tokens, playbackUrl, and MFA secrets", () => {
+  it("Pino redaction masks passwords, tokens, playbackUrl, and new passwords", () => {
     const chunks: string[] = [];
     const stream = new Writable({
       write(chunk, _enc, cb) {
@@ -190,12 +225,17 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
     );
 
     logger.info({
-      req: { headers: { authorization: "Bearer secret-jwt", cookie: "lf_refresh=abc" } },
+      req: {
+        headers: {
+          authorization: "Bearer secret-jwt",
+          cookie: "lf_refresh=abc",
+        },
+      },
       payload: {
         password: "SuperSecretPassword!",
         token: "raw-reset-token",
         playbackUrl: "https://minio/signed?sig=xyz",
-        mfaSecret: "JBSWY3DPEHPK3PXP",
+        newPassword: "replacement-password",
       },
     });
 
@@ -205,7 +245,7 @@ describe("Day 6 Reporting, AuditLog Isolation, Prometheus Cardinality, Pino Reda
     expect(output).not.toContain("SuperSecretPassword!");
     expect(output).not.toContain("raw-reset-token");
     expect(output).not.toContain("https://minio/signed?sig=xyz");
-    expect(output).not.toContain("JBSWY3DPEHPK3PXP");
+    expect(output).not.toContain("replacement-password");
   });
 
   it("Graceful app.close() drains cleanly", async () => {

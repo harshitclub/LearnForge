@@ -1,13 +1,7 @@
-import {
-  withSuperAdminBypassTx,
-  withTenantTx,
-  type TxClient,
-} from "../../infra/prisma.js";
-import {
-  resolveTenantContext,
-  type AuthenticatedActor,
-} from "../../shared/plugins/tenant.js";
-import { lockOrgAndCheckSeats } from "../organizations/seatAllocator.js";
+import { withSuperAdminBypassTx, withTenantTx, type TxClient } from "../../infra/prisma.js";
+import { resolveTenantContext, type AuthenticatedActor } from "../../shared/plugins/tenant.js";
+import { NotFoundError } from "../../shared/errors/AppError.js";
+import { getOrgSeatStats } from "../organizations/seatAllocator.js";
 
 export async function getOrganizationOverviewReport(
   actor: AuthenticatedActor,
@@ -15,74 +9,72 @@ export async function getOrganizationOverviewReport(
 ) {
   const targetOrgId = resolveTenantContext(actor, organizationIdInput);
   const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
-    actor.role === "SUPER_ADMIN"
-      ? withSuperAdminBypassTx(fn)
-      : withTenantTx(targetOrgId, fn);
+    actor.role === "SUPER_ADMIN" ? withSuperAdminBypassTx(fn) : withTenantTx(targetOrgId, fn);
 
   return runInTx(async (tx) => {
-    const seats = await lockOrgAndCheckSeats(tx, targetOrgId, 0);
-
-    const [enrollments, attempts, certificates] = await Promise.all([
-      tx.courseEnrollment.findMany({
-        where: { organizationId: targetOrgId },
-        include: {
-          courseVersion: {
-            include: { course: { select: { id: true, title: true } } },
-          },
-        },
-      }),
-      tx.assessmentAttempt.findMany({
-        where: { organizationId: targetOrgId, status: "SUBMITTED" },
-        select: { scorePercent: true, passed: true, assessmentVersionId: true },
-      }),
-      tx.certificate.findMany({
-        where: { organizationId: targetOrgId },
-        select: { status: true },
-      }),
-    ]);
-
-    const activeEnrollments = enrollments.filter((e) => e.status === "ACTIVE").length;
-    const completedEnrollments = enrollments.filter((e) => e.status === "COMPLETED").length;
-    const revokedEnrollments = enrollments.filter((e) => e.status === "REVOKED").length;
+    const where = { organizationId: targetOrgId };
+    const org = await tx.organization.findUnique({
+      where: { id: targetOrgId },
+      select: { maxEmployees: true },
+    });
+    if (!org) throw new NotFoundError("ORG_NOT_FOUND", "Organization not found");
+    const seats = await getOrgSeatStats(tx, targetOrgId, org.maxEmployees);
+    const enrollments = await tx.courseEnrollment.groupBy({
+      by: ["courseId", "status"],
+      where,
+      _count: true,
+    });
+    const attempts = await tx.assessmentAttempt.aggregate({
+      where: { ...where, status: "SUBMITTED" },
+      _avg: { scorePercent: true },
+      _count: true,
+    });
+    const passedAttempts = await tx.assessmentAttempt.count({
+      where: { ...where, status: "SUBMITTED", passed: true },
+    });
+    const certificates = await tx.certificate.groupBy({ by: ["status"], where, _count: true });
+    const courses = await tx.course.findMany({
+      where: { id: { in: enrollments.map((e) => e.courseId) } },
+      select: { id: true, title: true },
+    });
+    const titles = new Map(courses.map((c) => [c.id, c.title]));
+    const count = (status: string) =>
+      enrollments.reduce((sum, e) => sum + (e.status === status ? e._count : 0), 0);
+    const activeEnrollments = count("ACTIVE"),
+      completedEnrollments = count("COMPLETED"),
+      revokedEnrollments = count("REVOKED");
     const totalNonRevoked = activeEnrollments + completedEnrollments;
     const completionRatePercent =
       totalNonRevoked > 0 ? Math.round((completedEnrollments / totalNonRevoked) * 100) : 0;
 
-    const passedAttempts = attempts.filter((a) => a.passed === true).length;
-    const passRatePercent =
-      attempts.length > 0 ? Math.round((passedAttempts / attempts.length) * 100) : 0;
-    const avgScorePercent =
-      attempts.length > 0
-        ? Math.round(
-            attempts.reduce((sum, a) => sum + (a.scorePercent ?? 0), 0) /
-              attempts.length,
-          )
-        : 0;
-
+    const passRatePercent = attempts._count
+      ? Math.round((100 * passedAttempts) / attempts._count)
+      : 0;
+    const avgScorePercent = Math.round(attempts._avg.scorePercent ?? 0);
+    const certCount = (status: string) =>
+      certificates.find((c) => c.status === status)?._count ?? 0;
     const certCounts = {
-      issued: certificates.filter((c) => c.status === "ISSUED").length,
-      pendingOrGenerating: certificates.filter(
-        (c) => c.status === "PENDING_GENERATION" || c.status === "GENERATING",
-      ).length,
-      failed: certificates.filter((c) => c.status === "FAILED").length,
-      revoked: certificates.filter((c) => c.status === "REVOKED").length,
+      issued: certCount("ISSUED"),
+      pendingOrGenerating: certCount("PENDING_GENERATION") + certCount("GENERATING"),
+      failed: certCount("FAILED"),
+      revoked: certCount("REVOKED"),
     };
-
     const courseMap = new Map<
       string,
-      { courseId: string; courseTitle: string; enrolledCount: number; completedCount: number }
+      { courseId: string; courseTitle: string; enrolledCount: number; completedCount: number; revokedCount: number }
     >();
     for (const enr of enrollments) {
-      if (enr.status === "REVOKED") continue;
-      const key = enr.courseVersion.course.id;
+      const key = enr.courseId;
       const entry = courseMap.get(key) ?? {
         courseId: key,
-        courseTitle: enr.courseVersion.course.title,
+        courseTitle: titles.get(key) ?? "",
         enrolledCount: 0,
         completedCount: 0,
+        revokedCount: 0,
       };
-      entry.enrolledCount++;
-      if (enr.status === "COMPLETED") entry.completedCount++;
+      if (enr.status === "REVOKED") entry.revokedCount += enr._count;
+      else entry.enrolledCount += enr._count;
+      if (enr.status === "COMPLETED") entry.completedCount += enr._count;
       courseMap.set(key, entry);
     }
 
@@ -90,14 +82,14 @@ export async function getOrganizationOverviewReport(
       organizationId: targetOrgId,
       seats,
       enrollments: {
-        total: enrollments.length,
+        total: totalNonRevoked + revokedEnrollments,
         active: activeEnrollments,
         completed: completedEnrollments,
         revoked: revokedEnrollments,
         completionRatePercent,
       },
       assessments: {
-        totalSubmitted: attempts.length,
+        totalSubmitted: attempts._count,
         passed: passedAttempts,
         passRatePercent,
         avgScorePercent,
@@ -119,9 +111,7 @@ export async function listAuditLogs(
 ) {
   const targetOrgId = resolveTenantContext(actor, query.organizationId);
   const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
-    actor.role === "SUPER_ADMIN"
-      ? withSuperAdminBypassTx(fn)
-      : withTenantTx(targetOrgId, fn);
+    actor.role === "SUPER_ADMIN" ? withSuperAdminBypassTx(fn) : withTenantTx(targetOrgId, fn);
 
   const rows = await runInTx((tx) =>
     tx.auditLog.findMany({

@@ -18,7 +18,7 @@ import {
 
 const runIntegration = process.env.RUN_INTEGRATION_TESTS !== "false";
 
-describe.skipIf(!runIntegration)("Day 1 Live Docker Integration", () => {
+describe.skipIf(!runIntegration)("Live Docker Integration", () => {
   const orgAId = randomUUID();
   const orgBId = randomUUID();
   const userAId = randomUUID();
@@ -72,7 +72,9 @@ describe.skipIf(!runIntegration)("Day 1 Live Docker Integration", () => {
   afterAll(async () => {
     await withSuperAdminBypassTx(async (tx) => {
       await tx.user.deleteMany({ where: { id: { in: [userAId, userBId] } } });
-      await tx.organization.deleteMany({ where: { id: { in: [orgAId, orgBId] } } });
+      await tx.organization.deleteMany({
+        where: { id: { in: [orgAId, orgBId] } },
+      });
     });
     await deleteStorageObject(testKey).catch(() => {});
     await Promise.allSettled([

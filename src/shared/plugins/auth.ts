@@ -1,26 +1,20 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { getPrisma } from "../../infra/prisma.js";
 import { verifyAccessJwt } from "../../infra/crypto.js";
 import { getEnv } from "../../infra/env.js";
 import {
   getOrgAuthzState,
   getUserAuthzState,
 } from "../../modules/auth/authzCache.js";
-import {
-  ForbiddenError,
-  UnauthorizedError,
-} from "../errors/AppError.js";
+import { ForbiddenError, UnauthorizedError } from "../errors/AppError.js";
 import type { ActorRole, AuthenticatedActor } from "./tenant.js";
 
 declare module "fastify" {
   interface FastifyRequest {
     actor?: AuthenticatedActor;
+    sessionId?: string;
   }
 }
-
-const MFA_ENROLLMENT_ALLOWED_ROUTES = new Set([
-  "/api/v1/auth/mfa/setup",
-  "/api/v1/auth/mfa/enable",
-]);
 
 function buildAuthHook(forceAuthoritative: boolean) {
   return async function authenticateHook(
@@ -41,19 +35,35 @@ function buildAuthHook(forceAuthoritative: boolean) {
     try {
       payload = verifyAccessJwt(token);
     } catch {
-      throw new UnauthorizedError("INVALID_TOKEN", "Invalid or expired access token");
+      throw new UnauthorizedError(
+        "INVALID_TOKEN",
+        "Invalid or expired access token",
+      );
     }
 
-    const [userAuthz, orgAuthz] = await Promise.all([
+    const [userAuthz, orgAuthz, activeSession] = await Promise.all([
       getUserAuthzState(payload.sub, payload.orgId, forceAuthoritative),
       getOrgAuthzState(payload.orgId, forceAuthoritative),
+      // Tokens issued before the session rollout expire in ten minutes.
+      payload.sid
+        ? getPrisma().refreshToken.findFirst({
+            where: {
+              userId: payload.sub,
+              familyId: payload.sid,
+              revokedAt: null,
+              usedAt: null,
+              expiresAt: { gt: new Date() },
+            },
+            select: { id: true },
+          })
+        : true,
     ]);
 
     if (!userAuthz || userAuthz.status !== "ACTIVE") {
       throw new ForbiddenError("USER_INACTIVE", "User account is not active");
     }
 
-    if (userAuthz.tokenVersion !== payload.tv) {
+    if (!activeSession || userAuthz.tokenVersion !== payload.tv) {
       throw new UnauthorizedError("TOKEN_REVOKED", "Session has been revoked");
     }
 
@@ -64,17 +74,7 @@ function buildAuthHook(forceAuthoritative: boolean) {
       );
     }
 
-    // Enforce SUPER_ADMIN MFA enrollment before accessing any non-MFA-setup route
-    if (userAuthz.role === "SUPER_ADMIN" && (!userAuthz.mfaEnabled || payload.mfaPending)) {
-      const routeUrl = req.routeOptions?.url ?? "";
-      if (!MFA_ENROLLMENT_ALLOWED_ROUTES.has(routeUrl)) {
-        throw new ForbiddenError(
-          "MFA_ENROLLMENT_REQUIRED",
-          "SUPER_ADMIN must enroll MFA before accessing protected resources",
-        );
-      }
-    }
-
+    if (payload.sid) req.sessionId = payload.sid;
     req.actor = {
       userId: payload.sub,
       organizationId: userAuthz.organizationId,
@@ -125,7 +125,10 @@ export async function verifyCookieCsrfOrigin(
 
   if (origin) {
     if (origin !== expectedOrigin) {
-      throw new ForbiddenError("CSRF_ORIGIN_MISMATCH", "Invalid request origin");
+      throw new ForbiddenError(
+        "CSRF_ORIGIN_MISMATCH",
+        "Invalid request origin",
+      );
     }
     return;
   }
@@ -134,11 +137,17 @@ export async function verifyCookieCsrfOrigin(
     try {
       const refOrigin = new URL(referer).origin;
       if (refOrigin !== expectedOrigin) {
-        throw new ForbiddenError("CSRF_ORIGIN_MISMATCH", "Invalid request referer");
+        throw new ForbiddenError(
+          "CSRF_ORIGIN_MISMATCH",
+          "Invalid request referer",
+        );
       }
       return;
     } catch {
-      throw new ForbiddenError("CSRF_ORIGIN_MISMATCH", "Invalid request referer");
+      throw new ForbiddenError(
+        "CSRF_ORIGIN_MISMATCH",
+        "Invalid request referer",
+      );
     }
   }
 

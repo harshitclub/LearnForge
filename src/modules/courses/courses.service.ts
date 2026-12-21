@@ -1,3 +1,5 @@
+import {activeLicense} from "../courses/license.js";
+import {lockCourse} from "./draft.js";
 import { withSuperAdminBypassTx, withTenantTx } from "../../infra/prisma.js";
 import {
   AppError,
@@ -54,14 +56,19 @@ export async function createCourse(
   });
 }
 
-export async function listCourses(actor: AuthenticatedActor) {
+export async function listCourses(
+  actor: AuthenticatedActor,
+  page: import("../../shared/pagination.js").PageQuery = { limit: 50 },
+) {
   if (actor.role === "SUPER_ADMIN") {
     return withSuperAdminBypassTx(async (tx) => {
       const courses = await tx.course.findMany({
-        orderBy: { createdAt: "desc" },
+        ...(page.cursor ? { cursor: { id: page.cursor }, skip: 1 } : {}),
+        take: page.limit,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         include: {
           versions: { orderBy: { versionNumber: "desc" } },
-          _count: { select: { accesses: true } },
+          _count: { select: { accesses: {where:activeLicense()} } },
         },
       });
       return courses.map((c) => ({
@@ -82,7 +89,9 @@ export async function listCourses(actor: AuthenticatedActor) {
 
   return withTenantTx(actor.organizationId, async (tx) => {
     const accesses = await tx.organizationCourseAccess.findMany({
-      where: { organizationId: actor.organizationId },
+      take: page.limit,
+      orderBy: { courseId: "asc" },
+      where: { ...activeLicense(actor.organizationId), courseId: { gt: page.cursor } },
       include: {
         course: {
           include: {
@@ -110,17 +119,14 @@ export async function listCourses(actor: AuthenticatedActor) {
   });
 }
 
-export async function getCourseDetail(
-  actor: AuthenticatedActor,
-  courseId: string,
-) {
+export async function getCourseDetail(actor: AuthenticatedActor, courseId: string) {
   if (actor.role === "SUPER_ADMIN") {
     return withSuperAdminBypassTx(async (tx) => {
       const course = await tx.course.findUnique({
         where: { id: courseId },
         include: {
           versions: { orderBy: { versionNumber: "desc" } },
-          accesses: { select: { organizationId: true, grantedAt: true } },
+          accesses: { where:activeLicense(),select: { organizationId: true, grantedAt: true } },
         },
       });
       if (!course) {
@@ -145,6 +151,7 @@ export async function getCourseDetail(
   return withTenantTx(actor.organizationId, async (tx) => {
     const access = await tx.organizationCourseAccess.findUnique({
       where: {
+        ...activeLicense(),
         organizationId_courseId: {
           organizationId: actor.organizationId,
           courseId,
@@ -183,19 +190,41 @@ export async function getCourseDetail(
   });
 }
 
-export async function createCourseVersion(
-  actor: AuthenticatedActor,
-  courseId: string,
-) {
+export function getAuthoringVersion(courseId: string, versionId: string) {
   return withSuperAdminBypassTx(async (tx) => {
-    // Lock parent Course row to serialize concurrent versionNumber allocations
-    const locked = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "Course" WHERE id = ${courseId}::uuid FOR UPDATE
-    `;
-    if (locked.length === 0) {
-      throw new NotFoundError("COURSE_NOT_FOUND", "Course not found");
-    }
+    const version = await tx.courseVersion.findFirst({
+      where: { id: versionId, courseId },
+      select: {
+        id: true, versionNumber: true, status: true,
+        videos: {
+          orderBy: { orderIndex: "asc" },
+          select: {
+            orderIndex: true, isRequired: true,moduleName:true,
+            video: { select: { id: true, title: true, durationSeconds: true, status: true } },
+          },
+        },
+        assessmentVer: {
+          select: {
+            status: true, passingScorePercent: true, maxAttempts: true, timeLimitMinutes: true,
+            questions: {
+              orderBy: { orderIndex: "asc" },
+              select: {
+                orderIndex: true, prompt: true,points:true,explanation:true,
+                options: { select: { label: true, isCorrect: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!version) throw new NotFoundError("COURSE_VERSION_NOT_FOUND", "Course version not found");
+    return version;
+  });
+}
 
+export async function createCourseVersion(actor: AuthenticatedActor, courseId: string) {
+  return withSuperAdminBypassTx(async (tx) => {
+    await lockCourse(tx,courseId);
     const latest = await tx.courseVersion.findFirst({
       where: { courseId },
       orderBy: { versionNumber: "desc" },
@@ -238,10 +267,12 @@ export async function publishCourseVersion(
   versionId: string,
 ) {
   return withSuperAdminBypassTx(async (tx) => {
+    await lockCourse(tx,courseId);
+    await tx.$queryRaw`SELECT id FROM "CourseVersion" WHERE id = ${versionId}::uuid AND course_id = ${courseId}::uuid FOR UPDATE`;
     const version = await tx.courseVersion.findFirst({
       where: { id: versionId, courseId },
       include: {
-        course: { select: { title: true, description: true, status: true } },
+        assessmentVer:{select:{status:true}},course: { select: { title: true, description: true, status: true } },
         videos: {
           include: { video: { select: { status: true } } },
         },
@@ -257,18 +288,12 @@ export async function publishCourseVersion(
       );
     }
     if (version.status !== "DRAFT") {
-      throw new ConflictError(
-        "VERSION_NOT_DRAFT",
-        "Only DRAFT course versions can be published",
-      );
+      throw new ConflictError("VERSION_NOT_DRAFT", "Only DRAFT course versions can be published");
     }
     if (version.course.status === "ARCHIVED") {
-      throw new AppError(
-        400,
-        "COURSE_ARCHIVED",
-        "Cannot publish a version of an archived course",
-      );
+      throw new AppError(400, "COURSE_ARCHIVED", "Cannot publish a version of an archived course");
     }
+    if(version.assessmentVer&&version.assessmentVer.status!=="PUBLISHED")throw new ConflictError("ASSESSMENT_DRAFT","Publish the assessment first.");
     if (version.videos.length === 0) {
       throw new AppError(
         400,
@@ -276,12 +301,12 @@ export async function publishCourseVersion(
         "Cannot publish a course version with no playlist videos",
       );
     }
-    const hasInvalidVideo = version.videos.some((v) => v.video.status === "FAILED");
+    const hasInvalidVideo = version.videos.some((v) => v.video.status !== "READY");
     if (hasInvalidVideo) {
       throw new AppError(
         400,
         "COURSE_VERSION_INVALID_VIDEO",
-        "Course version contains failed video assets",
+        "All lesson videos must be ready",
       );
     }
 
@@ -323,6 +348,7 @@ export async function grantCourseAccess(
   organizationId: string,
 ) {
   return withSuperAdminBypassTx(async (tx) => {
+    await lockCourse(tx,courseId);
     const [course, org] = await Promise.all([
       tx.course.findUnique({ where: { id: courseId }, select: { id: true } }),
       tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } }),
@@ -335,6 +361,7 @@ export async function grantCourseAccess(
       create: { organizationId, courseId },
       update: {},
     });
+    if(access.expiresAt && access.expiresAt<=new Date()) throw new ConflictError("LICENSE_EXPIRED","Renew this license in Plans & licenses.");
 
     await tx.auditLog.create({
       data: {

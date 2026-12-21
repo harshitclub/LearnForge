@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const createEnrollmentBodySchema = z.strictObject({
+  reactivate: z.boolean().optional(),
   userId: z.string().uuid(),
   courseId: z.string().uuid(),
   organizationId: z.string().uuid().optional(),

@@ -1,7 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import { authenticate, requireRole } from "../../shared/plugins/auth.js";
+import { pageQuery } from "../../shared/pagination.js";
+import { platformSummary, compareOrganizations, learnerSummary } from "./dashboards.js";
+import { progressQuery, progressReport } from "./progressReport.js";
+import { authenticateAuthoritative, requireRole } from "../../shared/plugins/auth.js";
 import {
   auditLogsQuerySchema,
   overviewReportQuerySchema,
@@ -14,10 +17,26 @@ import {
 export async function reportingRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
 
+  const platform = [authenticateAuthoritative, requireRole("SUPER_ADMIN")];
+  const admins = [authenticateAuthoritative, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")];
+  r.get("/reports/platform", { preHandler: platform }, async () => platformSummary());
+  r.get("/reports/organizations", {
+    preHandler: platform, schema: { querystring: pageQuery },
+  }, async req => compareOrganizations(req.query));
+  r.get("/learn/overview", {
+    preHandler: [authenticateAuthoritative, requireRole("EMPLOYEE")],
+  }, async req => learnerSummary(req.actor!));
+  r.get("/reports/progress", {
+    preHandler: admins, schema: { querystring: progressQuery },
+  }, async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    return progressReport(req.actor!, req.query);
+  });
+
   r.get(
     "/reports/overview",
     {
-      preHandler: [authenticate, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")],
+      preHandler: admins,
       schema: {
         querystring: overviewReportQuerySchema,
         response: {
@@ -55,6 +74,7 @@ export async function reportingRoutes(app: FastifyInstance): Promise<void> {
                 courseTitle: z.string(),
                 enrolledCount: z.number(),
                 completedCount: z.number(),
+                revokedCount: z.number(),
               }),
             ),
           }),
@@ -69,7 +89,7 @@ export async function reportingRoutes(app: FastifyInstance): Promise<void> {
   r.get(
     "/reports/audit-logs",
     {
-      preHandler: [authenticate, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")],
+      preHandler: admins,
       schema: {
         querystring: auditLogsQuerySchema,
         response: {

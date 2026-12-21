@@ -1,10 +1,11 @@
+import { accountRoutes } from "./account.js";
+import { deviceLabel } from "./session.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import { getEnv } from "../../infra/env.js";
 import {
   authenticateAuthoritative,
-  requireRole,
   verifyCookieCsrfOrigin,
 } from "../../shared/plugins/auth.js";
 import { authRateLimitFallback } from "../../shared/plugins/rateLimitFallback.js";
@@ -13,25 +14,21 @@ import {
   authSuccessResponseSchema,
   forgotPasswordBodySchema,
   loginBodySchema,
-  loginResponseSchema,
-  mfaEnableBodySchema,
-  mfaVerifyBodySchema,
   resetPasswordBodySchema,
   signupBodySchema,
   verifyEmailBodySchema,
 } from "./auth.schemas.js";
 import {
   acceptInvite,
-  enableMfa,
   loginUser,
   logoutRefreshToken,
+  getProfile,
+  resendVerification,
   requestPasswordReset,
   resetPassword,
   rotateRefreshToken,
-  setupMfa,
   signupWithDomain,
   verifyEmail,
-  verifyMfaChallenge,
 } from "./auth.service.js";
 
 const REFRESH_COOKIE_NAME = "lf_refresh";
@@ -60,6 +57,19 @@ function clearRefreshCookie(reply: FastifyReply) {
 export async function authRoutes(app: FastifyInstance): Promise<void> {
   const r = app.withTypeProvider<ZodTypeProvider>();
 
+  accountRoutes(app, clearRefreshCookie);
+  r.get("/auth/me", { preHandler: [authenticateAuthoritative] }, async (req) =>
+    getProfile(req.actor!),
+  );
+  r.post(
+    "/auth/resend-verification",
+    {
+      config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
+      preHandler: [authRateLimitFallback(5, 60000)],
+      schema: { body: forgotPasswordBodySchema },
+    },
+    async (req) => resendVerification(req.body.email),
+  );
   r.post(
     "/auth/login",
     {
@@ -67,78 +77,17 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [authRateLimitFallback(10, 60_000)],
       schema: {
         body: loginBodySchema,
-        response: { 200: loginResponseSchema },
-      },
-    },
-    async (req, reply) => {
-      const result = await loginUser(req.body.email, req.body.password);
-      if (result.mfaRequired) {
-        return {
-          mfaRequired: true as const,
-          mfaChallengeToken: result.mfaChallengeToken,
-        };
-      }
-      if (result.rawRefreshToken) {
-        setRefreshCookie(reply, result.rawRefreshToken);
-      }
-      return {
-        mfaRequired: false as const,
-        accessToken: result.accessToken,
-        user: result.user,
-      };
-    },
-  );
-
-  r.post(
-    "/auth/mfa/setup",
-    {
-      preHandler: [authenticateAuthoritative, requireRole("SUPER_ADMIN")],
-      schema: {
-        response: {
-          200: z.object({ secret: z.string(), otpauthUri: z.string() }),
-        },
-      },
-    },
-    async (req) => setupMfa(req.actor!.userId),
-  );
-
-  r.post(
-    "/auth/mfa/enable",
-    {
-      preHandler: [authenticateAuthoritative, requireRole("SUPER_ADMIN")],
-      schema: {
-        body: mfaEnableBodySchema,
-        response: {
-          200: z.object({
-            mfaEnabled: z.boolean(),
-            recoveryCodes: z.array(z.string()),
-          }),
-        },
-      },
-    },
-    async (req) => enableMfa(req.actor!.userId, req.body.code),
-  );
-
-  r.post(
-    "/auth/mfa/verify",
-    {
-      config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
-      preHandler: [authRateLimitFallback(10, 60_000)],
-      schema: {
-        body: mfaVerifyBodySchema,
         response: { 200: authSuccessResponseSchema },
       },
     },
     async (req, reply) => {
-      const session = await verifyMfaChallenge(
-        req.body.mfaChallengeToken,
-        req.body.code,
+      const result = await loginUser(
+        req.body.email,
+        req.body.password,
+        deviceLabel(req.headers["user-agent"]),
       );
-      setRefreshCookie(reply, session.rawRefreshToken);
-      return {
-        accessToken: session.accessToken,
-        user: session.user,
-      };
+      setRefreshCookie(reply, result.rawRefreshToken);
+      return { accessToken: result.accessToken, user: result.user };
     },
   );
 
@@ -190,7 +139,8 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     async (req) => {
       await requestPasswordReset(req.body.email);
       return {
-        message: "If an active account exists, a password reset email has been queued.",
+        message:
+          "If an active account exists, a password reset email has been queued.",
       };
     },
   );
@@ -222,7 +172,10 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req, reply) => {
-      const session = await acceptInvite(req.body);
+      const session = await acceptInvite(
+        req.body,
+        deviceLabel(req.headers["user-agent"]),
+      );
       setRefreshCookie(reply, session.rawRefreshToken);
       return {
         accessToken: session.accessToken,

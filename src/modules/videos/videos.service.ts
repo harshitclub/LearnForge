@@ -1,3 +1,5 @@
+import { movieDuration } from "./duration.js";
+import { lockCourse } from "../courses/draft.js";
 import { randomUUID } from "node:crypto";
 import { withSuperAdminBypassTx } from "../../infra/prisma.js";
 import {
@@ -80,21 +82,9 @@ export async function initVideoUpload(
   };
 }
 
-function isMp4MagicBytes(bytes: Uint8Array): boolean {
-  if (bytes.length < 8) return false;
-  // ISO BMFF / MP4 'ftyp' box signature at byte offsets 4..7
-  return (
-    bytes[4] === 0x66 && // f
-    bytes[5] === 0x74 && // t
-    bytes[6] === 0x79 && // y
-    bytes[7] === 0x70 // p
-  );
-}
-
 export async function confirmVideoUpload(
   actor: AuthenticatedActor,
   videoId: string,
-  durationSecondsOverride?: number,
 ) {
   const video = await withSuperAdminBypassTx((tx) =>
     tx.video.findUnique({
@@ -116,30 +106,41 @@ export async function confirmVideoUpload(
     };
   }
   if (video.upload.status !== "PENDING") {
-    throw new ConflictError("UPLOAD_NOT_PENDING", "Upload is no longer pending");
+    throw new ConflictError(
+      "UPLOAD_NOT_PENDING",
+      "Upload is no longer pending",
+    );
   }
 
   const stagingKey = video.upload.stagingObjectKey;
-  let headBytes = 0;
-  let validMp4 = false;
-
+  let durationSeconds: number | null,
+    headBytes: number,
+    etag: string | undefined;
   try {
     const head = await headStorageObject(stagingKey);
-    headBytes = Number(head.ContentLength ?? 0);
-    const headerBytes = await getStorageObjectByteRange(stagingKey, 0, 11);
-    validMp4 = isMp4MagicBytes(headerBytes);
+    headBytes = Number(head.ContentLength);
+    etag = head.ETag;
+    durationSeconds =
+      headBytes === Number(video.upload.expectedBytes)
+        ? await movieDuration(headBytes, (start, end) =>
+            getStorageObjectByteRange(stagingKey, start, end),
+          )
+        : null;
   } catch {
-    validMp4 = false;
+    throw new AppError(
+      503,
+      "UPLOAD_CHECK_UNAVAILABLE",
+      "Could not read the upload. Retry confirmation.",
+    );
   }
-
-  const expectedBytes = Number(video.upload.expectedBytes);
-  if (!validMp4 || headBytes !== expectedBytes) {
+  if (!durationSeconds) {
     await deleteStorageObject(stagingKey).catch(() => {});
     await withSuperAdminBypassTx(async (tx) => {
-      await tx.videoUpload.update({
-        where: { id: video.upload!.id },
+      const marked = await tx.videoUpload.updateMany({
+        where: { id: video.upload!.id, status: "PENDING" },
         data: { status: "FAILED" },
       });
+      if (!marked.count) return;
       await tx.video.update({
         where: { id: video.id },
         data: { status: "FAILED" },
@@ -148,22 +149,27 @@ export async function confirmVideoUpload(
     throw new AppError(
       400,
       "INVALID_MP4_UPLOAD",
-      "Uploaded file failed MP4 header or byte-size verification and was cleaned up",
+      "Upload failed MP4 header, movie duration or byte-size validation",
     );
   }
 
   const finalObjectKey = `videos/${video.id}/source.mp4`;
-  await copyStorageObject(stagingKey, finalObjectKey);
-  await deleteStorageObject(stagingKey).catch(() => {});
-
-  const durationSeconds = durationSecondsOverride ?? video.durationSeconds;
-
+  try {
+    await copyStorageObject(stagingKey, finalObjectKey, etag);
+  } catch {
+    throw new AppError(503, "UPLOAD_COPY_FAILED", "Retry confirmation");
+  }
   const updated = await withSuperAdminBypassTx(async (tx) => {
-    await tx.videoUpload.update({
-      where: { id: video.upload!.id },
+    const claim = await tx.videoUpload.updateMany({
+      where: { id: video.upload!.id, status: "PENDING" },
       data: { status: "CONFIRMED" },
     });
 
+    if (!claim.count)
+      throw new ConflictError(
+        "UPLOAD_CHANGED",
+        "Upload has already been processed",
+      );
     const v = await tx.video.update({
       where: { id: video.id },
       data: {
@@ -188,6 +194,7 @@ export async function confirmVideoUpload(
     return v;
   });
 
+  await deleteStorageObject(stagingKey).catch(() => {});
   return {
     videoId: updated.id,
     status: updated.status,
@@ -204,11 +211,16 @@ export async function attachVideoToCourseVersion(
   input: { videoId: string; orderIndex: number; isRequired: boolean },
 ) {
   return withSuperAdminBypassTx(async (tx) => {
+    await lockCourse(tx, courseId);
+    await tx.$queryRaw`SELECT id FROM "CourseVersion" WHERE id = ${versionId}::uuid AND course_id = ${courseId}::uuid FOR UPDATE`;
     const version = await tx.courseVersion.findFirst({
       where: { id: versionId, courseId },
     });
     if (!version) {
-      throw new NotFoundError("COURSE_VERSION_NOT_FOUND", "Course version not found");
+      throw new NotFoundError(
+        "COURSE_VERSION_NOT_FOUND",
+        "Course version not found",
+      );
     }
     if (version.status !== "DRAFT") {
       throw new ConflictError(
@@ -226,6 +238,24 @@ export async function attachVideoToCourseVersion(
       );
     }
 
+    const existing = await tx.courseVersionVideo.findFirst({
+      where: {
+        courseVersionId: versionId,
+        OR: [{ videoId: input.videoId }, { orderIndex: input.orderIndex }],
+      },
+    });
+    if (existing) {
+      if (
+        existing.videoId === input.videoId &&
+        existing.orderIndex === input.orderIndex &&
+        existing.isRequired === input.isRequired
+      )
+        return existing;
+      throw new ConflictError(
+        "PLAYLIST_CHANGED",
+        "Lesson order changed. Reload the version before continuing.",
+      );
+    }
     const link = await tx.courseVersionVideo.create({
       data: {
         courseVersionId: versionId,
@@ -242,7 +272,12 @@ export async function attachVideoToCourseVersion(
         action: "COURSE_VERSION_VIDEO_LINKED",
         targetType: "CourseVersionVideo",
         targetId: link.id,
-        metadata: { courseId, versionId, videoId: input.videoId, orderIndex: input.orderIndex },
+        metadata: {
+          courseId,
+          versionId,
+          videoId: input.videoId,
+          orderIndex: input.orderIndex,
+        },
       },
     });
 

@@ -8,6 +8,7 @@ const booleanString = z
 
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  WORKER_METRICS_PORT: z.coerce.number().int().positive().max(65535).default(9100),
   PORT: z.coerce.number().int().positive().default(4000),
   HOST: z.string().default("0.0.0.0"),
   FRONTEND_ORIGIN: z.string().url().default("http://localhost:3000"),

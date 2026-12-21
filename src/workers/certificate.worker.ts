@@ -1,4 +1,5 @@
 import { UnrecoverableError, Worker, type Job } from "bullmq";
+import { writeOutboxEvent } from "../shared/outbox/outbox.js";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 import type { PrismaClient } from "../generated/prisma/client.js";
@@ -13,6 +14,7 @@ export interface CertificateJobData {
   eventType: "GENERATE_CERTIFICATE_PDF";
   payload: {
     certificateId: string;
+    regenerationCount?: number;
     organizationId: string;
   };
 }
@@ -21,7 +23,7 @@ interface CertificateSnapshot {
   recipientName?: string;
   organizationName?: string;
   courseTitle?: string;
-  scorePercent?: number;
+  scorePercent?: number | null;
   issuedDate?: string;
 }
 
@@ -47,7 +49,10 @@ async function renderCertificatePdfBuffer(params: {
     doc.on("error", reject);
 
     // Border frame
-    doc.rect(24, 24, doc.page.width - 48, doc.page.height - 48).lineWidth(2).stroke("#4F46E5");
+    doc
+      .rect(24, 24, doc.page.width - 48, doc.page.height - 48)
+      .lineWidth(2)
+      .stroke("#4F46E5");
 
     doc
       .fontSize(14)
@@ -78,7 +83,9 @@ async function renderCertificatePdfBuffer(params: {
       .fillColor("#475569")
       .text(
         `of ${params.snapshot.organizationName ?? "Organization"} has successfully completed`,
-        { align: "center" },
+        {
+          align: "center",
+        },
       );
 
     doc.moveDown(0.5);
@@ -92,7 +99,7 @@ async function renderCertificatePdfBuffer(params: {
       .fontSize(12)
       .fillColor("#334155")
       .text(
-        `Assessment Score: ${params.snapshot.scorePercent ?? 100}%   |   Verification Code: ${params.verificationCode}`,
+        `${params.snapshot.scorePercent == null ? "Video course completed" : "Assessment Score: " + params.snapshot.scorePercent + "%"}   |   Verification Code: ${params.verificationCode}`,
         { align: "center" },
       );
 
@@ -124,8 +131,12 @@ export async function processCertificateJob(
     const updated = await tx.certificate.updateMany({
       where: {
         id: certificateId,
+        regenerationCount: job.data.payload.regenerationCount ?? 0,
         status: { in: ["PENDING_GENERATION", "GENERATING", "FAILED"] },
-        OR: [{ generationLeaseExp: null }, { generationLeaseExp: { lte: now } }],
+        OR: [
+          { generationLeaseExp: null },
+          { generationLeaseExp: { lte: now } },
+        ],
       },
       data: {
         status: "GENERATING",
@@ -155,43 +166,112 @@ export async function processCertificateJob(
     };
   }
 
-  const env = getEnv();
-  const verifyUrl = `${env.FRONTEND_ORIGIN}/verify/${encodeURIComponent(claimed.verificationCode)}`;
-  const pdfBuffer = await renderCertificatePdfBuffer({
-    verificationCode: claimed.verificationCode,
-    verifyUrl,
-    snapshot: (claimed.snapshot ?? {}) as CertificateSnapshot,
-  });
-
-  const pdfObjectKey = `certificates/${claimed.organizationId}/${claimed.id}.pdf`;
-  await putStorageObject({
-    key: pdfObjectKey,
-    body: pdfBuffer,
-    contentType: "application/pdf",
-  });
-
-  // Never restore a certificate that was revoked while PDF generation was running
-  const finalized = await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
-    const res = await tx.certificate.updateMany({
-      where: {
-        id: claimed.id,
-        status: { not: "REVOKED" },
-      },
-      data: {
-        status: "ISSUED",
-        pdfObjectKey,
-        issuedAt: claimed.issuedAt ?? new Date(),
-        generationLeaseExp: null,
-      },
-    });
-    return res.count;
-  });
-
-  return {
-    status: finalized === 1 ? "ISSUED" : "REVOKED",
-    pdfObjectKey: finalized === 1 ? pdfObjectKey : undefined,
+  const owner = {
+    id: claimed.id,
+    status: "GENERATING" as const,
+    regenerationCount: claimed.regenerationCount,
+    generationClaimedAt: now,
+    generationLeaseExp: leaseExp,
   };
+  try {
+    const env = getEnv();
+    const verifyUrl = `${env.FRONTEND_ORIGIN}/verify/${encodeURIComponent(claimed.verificationCode)}`;
+    const pdfBuffer = await renderCertificatePdfBuffer({
+      verificationCode: claimed.verificationCode,
+      verifyUrl,
+      snapshot: (claimed.snapshot ?? {}) as CertificateSnapshot,
+    });
+
+    const pdfObjectKey = `certificates/${claimed.organizationId}/${claimed.id}/v${claimed.regenerationCount + 1}.pdf`;
+    await putStorageObject({
+      key: pdfObjectKey,
+      body: pdfBuffer,
+      contentType: "application/pdf",
+    });
+
+    // Never restore a certificate that was revoked while PDF generation was running
+    const finalized = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
+      const res = await tx.certificate.updateMany({
+        where: owner,
+        data: {
+          status: "ISSUED",
+          pdfObjectKey,
+          issuedAt: claimed.issuedAt ?? new Date(),
+          generationLeaseExp: null,
+        },
+      });
+      if (res.count) {
+        const user = await tx.user.findUniqueOrThrow({
+          where: { id: claimed.userId },
+          select: { email: true },
+        });
+        await writeOutboxEvent(tx, {
+          organizationId: claimed.organizationId,
+          eventType: "SEND_CERTIFICATE_EMAIL",
+          payload: {
+            recipientEmail: user.email,
+            verificationCode: claimed.verificationCode,
+          },
+        });
+      }
+      return res.count;
+    });
+
+    return {
+      status: finalized === 1 ? "ISSUED" : "SKIPPED",
+      pdfObjectKey: finalized === 1 ? pdfObjectKey : undefined,
+    };
+  } catch (error) {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.bypass_rls','true',true)`;
+      await tx.certificate.updateMany({
+        where: owner,
+        data: {
+          status:
+            (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1)
+              ? "FAILED"
+              : "PENDING_GENERATION",
+          generationLeaseExp: null,
+        },
+      });
+    });
+    throw error;
+  }
+}
+
+// Requeue abandoned claims even when BullMQ has already acknowledged a duplicate.
+export async function recoverCertificateLeases(prisma: PrismaClient) {
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT set_config('app.bypass_rls','true',true)`;
+    const now = new Date();
+    const expired = await tx.certificate.findMany({
+      where: { status: "GENERATING", generationLeaseExp: { lte: now } },
+      take: 50,
+      select: { id: true, organizationId: true, regenerationCount: true },
+    });
+    for (const cert of expired) {
+      const reset = await tx.certificate.updateMany({
+        where: {
+          id: cert.id,
+          regenerationCount: cert.regenerationCount,
+          status: "GENERATING",
+          generationLeaseExp: { lte: now },
+        },
+        data: { generationLeaseExp: null, status: "PENDING_GENERATION" },
+      });
+      if (reset.count)
+        await writeOutboxEvent(tx, {
+          organizationId: cert.organizationId,
+          eventType: "GENERATE_CERTIFICATE_PDF",
+          payload: {
+            certificateId: cert.id,
+            organizationId: cert.organizationId,
+            regenerationCount: cert.regenerationCount,
+          },
+        });
+    }
+  });
 }
 
 export function createCertificateWorker(

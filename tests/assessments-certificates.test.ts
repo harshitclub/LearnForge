@@ -1,23 +1,19 @@
+import { shutdown } from "./lifecycle.js";
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import type { Job } from "bullmq";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as storage from "../src/infra/storage.js";
+import { vi, afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { hashPassword, signAccessJwt } from "../src/infra/crypto.js";
-import {
-  closePrisma,
-  getPrisma,
-  withSuperAdminBypassTx,
-} from "../src/infra/prisma.js";
-import { closeRedisCache } from "../src/infra/redisCache.js";
-import { closeRedisQueue } from "../src/infra/redisQueue.js";
+import { getPrisma, withSuperAdminBypassTx } from "../src/infra/prisma.js";
 import { headStorageObject } from "../src/infra/storage.js";
 import {
   processCertificateJob,
   type CertificateJobData,
 } from "../src/workers/certificate.worker.js";
 
-describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verification", () => {
+describe("Assessments, Grading, Certificates, PDF+QR Worker & Public Verification", () => {
   const runId = randomUUID().slice(0, 8);
   const platformOrgId = randomUUID();
   const orgId = randomUUID();
@@ -68,7 +64,6 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
             passwordHash: pwHash,
             role: "SUPER_ADMIN",
             status: "ACTIVE",
-            mfaEnabled: true,
           },
           {
             id: learnerFailId,
@@ -110,8 +105,7 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
           versions: {
             create: {
               versionNumber: 1,
-              status: "PUBLISHED",
-              publishedAt: new Date(),
+              status: "DRAFT",
               videos: {
                 create: {
                   videoId: video.id,
@@ -198,6 +192,13 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
       headers: { authorization: `Bearer ${superAdminToken}` },
     });
     expect(pubRes.statusCode).toBe(200);
+    const release = await app.inject({
+      method: "POST",
+      url:
+        "/api/v1/courses/" + courseId + "/versions/" + versionId + "/publish",
+      headers: { authorization: "Bearer " + superAdminToken },
+    });
+    expect(release.statusCode, release.body).toBe(200);
 
     const q = await withSuperAdminBypassTx((tx) =>
       tx.question.findFirstOrThrow({
@@ -211,10 +212,7 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
   });
 
   afterAll(async () => {
-    await app.close();
-    await closePrisma();
-    await closeRedisCache();
-    await closeRedisQueue();
+    await shutdown(app);
   });
 
   it("Blocks assessment start before playlist completion, then enforces simultaneous start & maxAttempts", async () => {
@@ -259,6 +257,18 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
 
     const attempt1Id = (s1.statusCode === 201 ? s1 : s2).json().attemptId;
 
+    const recover = (token: string) =>
+      app.inject({
+        method: "GET",
+        url: "/api/v1/learn/assessments/attempts/" + attempt1Id,
+        headers: { authorization: "Bearer " + token },
+      });
+    const active = await recover(learnerFailToken);
+    expect(active.statusCode).toBe(200);
+    expect(active.json().questions.length).toBeGreaterThan(0);
+    expect(active.body).not.toContain("isCorrect");
+    expect((await recover(learnerPassToken)).statusCode).toBe(404);
+
     // Fail attempt 1
     const sub1 = await app.inject({
       method: "POST",
@@ -268,7 +278,23 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
     });
     expect(sub1.statusCode).toBe(200);
     expect(sub1.json().passed).toBe(false);
+    const review = (token: string) =>
+      app.inject({
+        url: "/api/v1/submissions/" + attempt1Id + "?organizationId=" + orgId,
+        headers: { authorization: "Bearer " + token },
+      });
+    expect((await review(superAdminToken)).json()).toMatchObject({
+      questions: [{ correct: false, selected: "Shared Admin Root", points: 1 }],
+    });
+    expect((await review(learnerFailToken)).statusCode).toBe(403);
     expect(sub1.json().certificateId).toBeNull();
+    const graded = await recover(learnerFailToken);
+    expect(graded.json().questions).toEqual([]);
+    expect(graded.json().attempts[0]).toMatchObject({
+      status: "SUBMITTED",
+      passed: false,
+    });
+    expect(graded.body).not.toContain("correctOptionId");
 
     // Start and fail attempt 2
     const s3 = await app.inject({
@@ -317,6 +343,36 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
     expect(startRes.statusCode).toBe(201);
     const attemptId = startRes.json().attemptId;
 
+    for (const answers of [
+      [{ questionId: q1Id, optionId: randomUUID() }],
+      Array(2).fill({ questionId: q1Id, optionId: q1CorrectOptId }),
+    ]) {
+      const invalid = await app.inject({
+        method: "POST",
+        url: "/api/v1/learn/assessments/attempts/" + attemptId + "/submit",
+        headers: { authorization: "Bearer " + learnerPassToken },
+        payload: { answers },
+      });
+      expect(invalid.statusCode).toBe(400);
+      expect(invalid.json().error.code).toBe("INVALID_ANSWERS");
+    }
+    // Expiring the license mid-attempt must block grading without consuming the submission.
+    const term = (expiresAt: Date | null) =>
+      withSuperAdminBypassTx((tx) =>
+        tx.organizationCourseAccess.updateMany({
+          where: { organizationId: orgId, courseId },
+          data: { expiresAt },
+        }),
+      );
+    await term(new Date(Date.now() - 1000));
+    const denied = await app.inject({
+      method: "POST",
+      url: "/api/v1/learn/assessments/attempts/" + attemptId + "/submit",
+      headers: { authorization: "Bearer " + learnerPassToken },
+      payload: { answers: [{ questionId: q1Id, optionId: q1CorrectOptId }] },
+    });
+    expect(denied.statusCode).toBe(403);
+    await term(null);
     // Simultaneous submit -> 1 succeeds (200), 1 conflicts (409)
     const [sub1, sub2] = await Promise.all([
       app.inject({
@@ -338,6 +394,12 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
     expect(passBody.passed).toBe(true);
     expect(passBody.scorePercent).toBe(100);
     const certId = passBody.certificateId as string;
+    const foreign = await app.inject({
+      method: "GET",
+      url: "/api/v1/learn/certificates?id=" + certId,
+      headers: { authorization: "Bearer " + learnerFailToken },
+    });
+    expect(foreign.json()).toEqual([]);
     const verificationCode = passBody.verificationCode as string;
 
     // Simulate crashed worker with expired lease before running processCertificateJob
@@ -360,6 +422,18 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
       },
     } as Job<CertificateJobData>;
 
+    const failedUpload = vi
+      .spyOn(storage, "putStorageObject")
+      .mockRejectedValueOnce(new Error("storage unavailable"));
+    await expect(processCertificateJob(getPrisma(), certJob)).rejects.toThrow(
+      "storage unavailable",
+    );
+    failedUpload.mockRestore();
+    const failed = await withSuperAdminBypassTx((tx) =>
+      tx.certificate.findUniqueOrThrow({ where: { id: certId } }),
+    );
+    expect(failed.status).toBe("FAILED");
+    expect(failed.generationLeaseExp).toBeNull();
     const genRes = await processCertificateJob(getPrisma(), certJob);
     expect(genRes.status).toBe("ISSUED");
     expect(genRes.pdfObjectKey).toBeTruthy();
@@ -382,13 +456,105 @@ describe("Day 5 Assessments, Grading, Certificates, PDF+QR Worker & Public Verif
       method: "POST",
       url: `/api/v1/certificates/${certId}/regenerate`,
       headers: { authorization: `Bearer ${superAdminToken}` },
-      payload: { recipientName: "Learner Pass Updated", reason: "Legal name correction" },
+      payload: {
+        recipientName: "Learner Pass Updated",
+        reason: "Legal name correction",
+      },
     });
     expect(regenRes.statusCode).toBe(200);
     expect(regenRes.json().id).toBe(certId);
     expect(regenRes.json().verificationCode).toBe(verificationCode);
     expect(regenRes.json().regenerationCount).toBe(1);
 
+    const stale = await processCertificateJob(getPrisma(), certJob);
+    expect(stale.status).toBe("PENDING_GENERATION");
+    certJob.data.payload.regenerationCount = 1;
+    const regenerated = await processCertificateJob(getPrisma(), certJob);
+    expect(regenerated.pdfObjectKey).toContain("/v2.pdf");
+    expect(regenerated.pdfObjectKey).not.toBe(genRes.pdfObjectKey);
+    const course = await app.inject({
+      method: "GET",
+      url: "/api/v1/learn/courses/" + courseId,
+      headers: { authorization: "Bearer " + learnerPassToken },
+    });
+    expect(course.json().status).toBe("COMPLETED");
+    const summary = await app.inject({
+      method: "GET",
+      url: "/api/v1/reports/overview?organizationId=" + orgId,
+      headers: { authorization: "Bearer " + superAdminToken },
+    });
+    expect(summary.json()).toMatchObject({
+      enrollments: {
+        active: 1,
+        completed: 1,
+        revoked: 0,
+        completionRatePercent: 50,
+      },
+      assessments: { totalSubmitted: 3, passed: 1, passRatePercent: 33 },
+      certificates: { issued: 1 },
+      courseBreakdown: [
+        { courseId, enrolledCount: 2, completedCount: 1, revokedCount: 0 },
+      ],
+    });
+    const report = await app.inject({
+      method: "GET",
+      url:
+        "/api/v1/reports/progress?organizationId=" +
+        orgId +
+        "&courseId=" +
+        courseId +
+        "&status=COMPLETED",
+      headers: { authorization: "Bearer " + superAdminToken },
+    });
+    expect(report.statusCode).toBe(200);
+    expect(report.json().items).toMatchObject([
+      {
+        status: "COMPLETED",
+        submitted: 1,
+        bestScore: passBody.scorePercent,
+        finished: 1,
+      },
+    ]);
+    const dashboard = await app.inject({
+      method: "GET",
+      url: "/api/v1/learn/overview",
+      headers: { authorization: "Bearer " + learnerPassToken },
+    });
+    expect(dashboard.json()).toMatchObject({
+      completed: 1,
+      active: 0,
+      issued: 1,
+    });
+    const totals = await app.inject({
+      method: "GET",
+      url: "/api/v1/reports/platform",
+      headers: { authorization: "Bearer " + superAdminToken },
+    });
+    expect(totals.json().completed).toBeGreaterThanOrEqual(1);
+    const repeated = await app.inject({
+      method: "POST",
+      url: "/api/v1/enrollments",
+      headers: { authorization: "Bearer " + superAdminToken },
+      payload: { organizationId: orgId, userId: learnerPassId, courseId },
+    });
+    expect(repeated.json().status).toBe("COMPLETED");
+    const replay = await app.inject({
+      method: "POST",
+      url:
+        "/api/v1/learn/courses/" +
+        courseId +
+        "/videos/" +
+        videoId +
+        "/playback-sessions",
+      headers: { authorization: "Bearer " + learnerPassToken },
+    });
+    expect(replay.statusCode).toBe(201);
+    const notices = await withSuperAdminBypassTx((tx) =>
+      tx.outboxEvent.count({
+        where: { organizationId: orgId, eventType: "SEND_CERTIFICATE_EMAIL" },
+      }),
+    );
+    expect(notices).toBe(2);
     // Revoke certificate -> worker & regeneration cannot restore REVOKED
     const revokeRes = await app.inject({
       method: "POST",

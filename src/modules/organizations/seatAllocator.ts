@@ -48,14 +48,8 @@ export async function countConsumedEmployeeSeats(
  * and enforces the EMPLOYEE seat limit inside the current transaction.
  * CLIENT_ADMIN accounts and invitations do not consume employee seats.
  */
-export async function lockOrgAndCheckSeats(
-  tx: TxClient,
-  organizationId: string,
-  requestedEmployeeSeats: number,
-): Promise<SeatStats> {
-  const rows = await tx.$queryRaw<
-    Array<{ id: string; max_employees: number; status: string }>
-  >`
+export async function lockActiveOrg(tx: TxClient, organizationId: string) {
+  const rows = await tx.$queryRaw<Array<{ id: string; max_employees: number; status: string }>>`
     SELECT id, max_employees, status
     FROM "Organization"
     WHERE id = ${organizationId}::uuid
@@ -70,7 +64,22 @@ export async function lockOrgAndCheckSeats(
     throw new ForbiddenError("ORG_SUSPENDED", "Organization is suspended");
   }
 
-  const counts = await countConsumedEmployeeSeats(tx, organizationId);
+  return org;
+}
+export async function lockOrgAndCheckSeats(
+  tx: TxClient,
+  organizationId: string,
+  requestedEmployeeSeats: number,
+) {
+  const org = await lockActiveOrg(tx, organizationId);
+  return checkSeats(tx, org, requestedEmployeeSeats);
+}
+export async function checkSeats(
+  tx: TxClient,
+  org: { id: string; max_employees: number },
+  requestedEmployeeSeats: number,
+) {
+  const counts = await countConsumedEmployeeSeats(tx, org.id);
   if (
     requestedEmployeeSeats > 0 &&
     counts.consumedSeats + requestedEmployeeSeats > org.max_employees

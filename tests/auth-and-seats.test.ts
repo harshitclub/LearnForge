@@ -1,17 +1,12 @@
+import { shutdown } from "./lifecycle.js";
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
-import { generateSync } from "otplib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { hashPassword, sha256Hex } from "../src/infra/crypto.js";
-import {
-  closePrisma,
-  withSuperAdminBypassTx,
-} from "../src/infra/prisma.js";
-import { closeRedisCache } from "../src/infra/redisCache.js";
-import { closeRedisQueue } from "../src/infra/redisQueue.js";
+import { withSuperAdminBypassTx } from "../src/infra/prisma.js";
 
-describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
+describe("Auth, Organizations & Seat Concurrency", () => {
   const platformOrgId = randomUUID();
   const superAdminId = randomUUID();
   const superAdminEmail = `sa-${platformOrgId.slice(0, 8)}@learnforge.test`;
@@ -55,28 +50,28 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
   afterAll(async () => {
     await withSuperAdminBypassTx(async (tx) => {
       const orgIds = [platformOrgId, orgAId].filter(Boolean);
-      await tx.outboxEvent.deleteMany({ where: { organizationId: { in: orgIds } } });
-      await tx.auditLog.deleteMany({ where: { organizationId: { in: orgIds } } });
-      await tx.invitation.deleteMany({ where: { organizationId: { in: orgIds } } });
+      await tx.outboxEvent.deleteMany({
+        where: { organizationId: { in: orgIds } },
+      });
+      await tx.auditLog.deleteMany({
+        where: { organizationId: { in: orgIds } },
+      });
+      await tx.invitation.deleteMany({
+        where: { organizationId: { in: orgIds } },
+      });
       await tx.idempotencyRecord.deleteMany({
         where: { organizationId: { in: orgIds } },
       });
       await tx.refreshToken.deleteMany({
         where: { user: { organizationId: { in: orgIds } } },
       });
-      await tx.mfaRecoveryCode.deleteMany({ where: { userId: superAdminId } });
       await tx.user.deleteMany({ where: { organizationId: { in: orgIds } } });
       await tx.organization.deleteMany({ where: { id: { in: orgIds } } });
     });
-    await app.close();
-    await Promise.allSettled([
-      closePrisma(),
-      closeRedisCache(),
-      closeRedisQueue(),
-    ]);
+    await shutdown(app);
   });
 
-  it("SUPER_ADMIN logs in, sets up TOTP MFA, and verifies MFA challenge", async () => {
+  it("SUPER_ADMIN can manage organizations immediately after password login", async () => {
     const loginRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
@@ -87,79 +82,18 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     const loginJson = loginRes.json() as { accessToken: string };
     superAdminToken = loginJson.accessToken;
 
-    // Before MFA is enabled, SUPER_ADMIN is blocked from /api/v1/organizations
-    const blockedBeforeMfa = await app.inject({
+    expect(Object.keys(loginJson).sort()).toEqual(["accessToken", "user"]);
+    expect(
+      loginRes.cookies.some(
+        (cookie) => cookie.name === "lf_refresh" && cookie.httpOnly,
+      ),
+    ).toBe(true);
+    const response = await app.inject({
       method: "GET",
       url: "/api/v1/organizations",
-      headers: { authorization: `Bearer ${superAdminToken}` },
+      headers: { authorization: "Bearer " + superAdminToken },
     });
-    expect(blockedBeforeMfa.statusCode).toBe(403);
-    expect((blockedBeforeMfa.json() as { error: { code: string } }).error.code).toBe(
-      "MFA_ENROLLMENT_REQUIRED",
-    );
-
-    const setupRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/mfa/setup",
-      headers: { authorization: `Bearer ${superAdminToken}` },
-    });
-    expect(setupRes.statusCode).toBe(200);
-    const { secret } = setupRes.json() as { secret: string };
-
-    const totpCode = generateSync({ secret });
-    const enableRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/mfa/enable",
-      headers: { authorization: `Bearer ${superAdminToken}` },
-      payload: { code: totpCode },
-    });
-    expect(enableRes.statusCode).toBe(200);
-    expect((enableRes.json() as { recoveryCodes: string[] }).recoveryCodes).toHaveLength(8);
-
-    const mfaLoginRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/login",
-      remoteAddress: testIp,
-      payload: { email: superAdminEmail, password },
-    });
-    expect(mfaLoginRes.statusCode).toBe(200);
-    const mfaPrompt = mfaLoginRes.json() as {
-      mfaRequired: boolean;
-      mfaChallengeToken: string;
-    };
-    expect(mfaPrompt.mfaRequired).toBe(true);
-
-    // mfaChallengeToken cannot be used as an Access JWT
-    const challengeAsAccess = await app.inject({
-      method: "GET",
-      url: "/api/v1/organizations",
-      headers: { authorization: `Bearer ${mfaPrompt.mfaChallengeToken}` },
-    });
-    expect(challengeAsAccess.statusCode).toBe(401);
-
-    const verifyRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/mfa/verify",
-      remoteAddress: testIp,
-      payload: {
-        mfaChallengeToken: mfaPrompt.mfaChallengeToken,
-        code: generateSync({ secret }),
-      },
-    });
-    expect(verifyRes.statusCode).toBe(200);
-    superAdminToken = (verifyRes.json() as { accessToken: string }).accessToken;
-
-    // mfaChallengeToken cannot be reused a second time
-    const replayMfaRes = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/mfa/verify",
-      remoteAddress: testIp,
-      payload: {
-        mfaChallengeToken: mfaPrompt.mfaChallengeToken,
-        code: generateSync({ secret }),
-      },
-    });
-    expect(replayMfaRes.statusCode).toBe(401);
+    expect(response.statusCode).toBe(200);
   });
 
   it("SUPER_ADMIN creates Org A (maxEmployees=2) with Idempotency-Key enforcement", async () => {
@@ -339,7 +273,6 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
     expect(disableRes.statusCode).toBe(200);
 
     // Existing Access JWT is blocked immediately (cached & invalidated)
-    // Wait: employee hits /organizations/me (forbidden anyway) or /auth/mfa/setup?
     // Let's test on /api/v1/organizations/me with clientAdminToken after org suspend:
     const suspendRes = await app.inject({
       method: "PATCH",
@@ -355,9 +288,9 @@ describe("Day 2 Auth, MFA, Organizations & Seat Concurrency", () => {
       headers: { authorization: `Bearer ${clientAdminToken}` },
     });
     expect(blockedOrgRes.statusCode).toBe(403);
-    expect((blockedOrgRes.json() as { error: { code: string } }).error.code).toBe(
-      "ORG_SUSPENDED",
-    );
+    expect(
+      (blockedOrgRes.json() as { error: { code: string } }).error.code,
+    ).toBe("ORG_SUSPENDED");
 
     // Reactivate org for cleanup/subsequent tests
     await app.inject({

@@ -18,6 +18,9 @@ import { getPrisma } from "./infra/prisma.js";
 import { getRedisCache } from "./infra/redisCache.js";
 import { getRedisQueue } from "./infra/redisQueue.js";
 import { AppError } from "./shared/errors/AppError.js";
+import {platformRoutes} from "./modules/platform/routes.js";
+import {experienceRoutes} from "./modules/experience/routes.js";
+import {notificationRoutes} from "./modules/notifications/routes.js";
 import { assessmentRoutes } from "./modules/assessments/assessments.routes.js";
 import { authRoutes } from "./modules/auth/auth.routes.js";
 import { certificateRoutes } from "./modules/certificates/certificates.routes.js";
@@ -35,7 +38,8 @@ export const PINO_REDACT_PATHS = [
   "*.password",
   "*.token",
   "*.playbackUrl",
-  "*.mfaSecret",
+  "*.newPassword",
+  "*.currentPassword",
   "*.encryptedToken",
   "*.rawRefreshToken",
 ];
@@ -77,6 +81,7 @@ export function buildApp(): FastifyInstance {
   app.register(helmet);
   app.register(cors, {
     origin: env.FRONTEND_ORIGIN,
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE"],
     credentials: true,
   });
   app.register(cookie);
@@ -114,6 +119,9 @@ export function buildApp(): FastifyInstance {
   app.register(
     async (api) => {
       await api.register(authRoutes);
+      await api.register(notificationRoutes);
+      await api.register(experienceRoutes);
+      await api.register(platformRoutes);
       await api.register(organizationRoutes);
       await api.register(userRoutes);
       await api.register(courseRoutes);
@@ -156,17 +164,13 @@ export function buildApp(): FastifyInstance {
       });
     }
 
-    if (
-      fastifyErr.statusCode &&
-      fastifyErr.statusCode >= 400 &&
-      fastifyErr.statusCode < 500
-    ) {
+    if (fastifyErr.statusCode && fastifyErr.statusCode >= 400 && fastifyErr.statusCode < 500) {
       return reply.status(fastifyErr.statusCode).send({
         error: {
           code:
             fastifyErr.statusCode === 429
               ? "RATE_LIMIT_EXCEEDED"
-              : fastifyErr.code ?? "BAD_REQUEST",
+              : (fastifyErr.code ?? "BAD_REQUEST"),
           message: fastifyErr.message ?? "Request rejected",
           requestId: req.id,
         },
@@ -245,9 +249,7 @@ export function buildApp(): FastifyInstance {
       }
 
       const ready =
-        details.postgres === "ok" &&
-        details.redisCache === "ok" &&
-        details.redisQueue === "ok";
+        details.postgres === "ok" && details.redisCache === "ok" && details.redisQueue === "ok";
 
       if (!ready) {
         return reply.status(503).send({ status: "not_ready", details });
@@ -261,7 +263,9 @@ export function buildApp(): FastifyInstance {
     },
   );
 
-  app.get("/metrics", async (_req, reply) => {
+  app.get("/metrics", async (req, reply) => {
+    if (env.NODE_ENV === "production" && !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.ip))
+      return reply.code(404).send();
     await refreshOperationalGauges(metrics);
     reply.header("Content-Type", metrics.registry.contentType);
     return metrics.registry.metrics();

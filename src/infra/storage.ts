@@ -15,6 +15,8 @@ let publicS3: S3Client | null = null;
 function createClient(endpoint: string): S3Client {
   const env = getEnv();
   return new S3Client({
+    // A signed browser PUT has no body at signing time. Avoid signing an empty checksum.
+    requestChecksumCalculation: "WHEN_REQUIRED",
     region: env.S3_REGION,
     endpoint,
     forcePathStyle: env.S3_FORCE_PATH_STYLE,
@@ -74,16 +76,15 @@ export async function createPresignedGetUrl(params: {
 
 export async function headStorageObject(key: string) {
   const env = getEnv();
-  return getInternalS3().send(
-    new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: key }),
-  );
+  return getInternalS3().send(new HeadObjectCommand({ Bucket: env.S3_BUCKET, Key: key }));
 }
 
-export async function copyStorageObject(sourceKey: string, destKey: string) {
+export async function copyStorageObject(sourceKey: string, destKey: string, etag?: string) {
   const env = getEnv();
   return getInternalS3().send(
     new CopyObjectCommand({
       Bucket: env.S3_BUCKET,
+      CopySourceIfMatch: etag,
       CopySource: `${env.S3_BUCKET}/${sourceKey}`,
       Key: destKey,
     }),
@@ -92,9 +93,7 @@ export async function copyStorageObject(sourceKey: string, destKey: string) {
 
 export async function deleteStorageObject(key: string) {
   const env = getEnv();
-  return getInternalS3().send(
-    new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: key }),
-  );
+  return getInternalS3().send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: key }));
 }
 
 export async function putStorageObject(params: {
@@ -115,9 +114,7 @@ export async function putStorageObject(params: {
 
 export async function getStorageObjectText(key: string): Promise<string> {
   const env = getEnv();
-  const res = await getInternalS3().send(
-    new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: key }),
-  );
+  const res = await getInternalS3().send(new GetObjectCommand({ Bucket: env.S3_BUCKET, Key: key }));
   if (!res.Body) {
     throw new Error(`Empty object body for key ${key}`);
   }

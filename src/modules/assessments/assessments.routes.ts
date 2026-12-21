@@ -1,11 +1,8 @@
+import {libraryRoutes} from "./library.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import {
-  authenticate,
-  authenticateAuthoritative,
-  requireRole,
-} from "../../shared/plugins/auth.js";
+import { authenticateAuthoritative, requireRole } from "../../shared/plugins/auth.js";
 import {
   attemptIdParamsSchema,
   courseVersionAssessmentParamsSchema,
@@ -14,6 +11,7 @@ import {
   upsertAssessmentBodySchema,
 } from "./assessments.schemas.js";
 import {
+  learnerAssessment,
   publishAssessmentVersion,
   startAssessmentAttempt,
   submitAssessmentAttempt,
@@ -21,6 +19,7 @@ import {
 } from "./assessments.service.js";
 
 export async function assessmentRoutes(app: FastifyInstance): Promise<void> {
+  libraryRoutes(app);
   const r = app.withTypeProvider<ZodTypeProvider>();
 
   r.post(
@@ -72,18 +71,31 @@ export async function assessmentRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return publishAssessmentVersion(
-        req.actor!,
-        req.params.courseId,
-        req.params.versionId,
-      );
+      return publishAssessmentVersion(req.actor!, req.params.courseId, req.params.versionId);
+    },
+  );
+
+  r.get(
+    "/learn/courses/:courseId/assessment",
+    { preHandler: [authenticateAuthoritative], schema: { params: startAssessmentParamsSchema } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      return learnerAssessment(req.actor!, req.params);
+    },
+  );
+  r.get(
+    "/learn/assessments/attempts/:attemptId",
+    { preHandler: [authenticateAuthoritative], schema: { params: attemptIdParamsSchema } },
+    async (req, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      return learnerAssessment(req.actor!, req.params);
     },
   );
 
   r.post(
     "/learn/courses/:courseId/assessments/start",
     {
-      preHandler: [authenticate],
+      preHandler: [authenticateAuthoritative],
       schema: {
         params: startAssessmentParamsSchema,
         response: {
@@ -98,7 +110,7 @@ export async function assessmentRoutes(app: FastifyInstance): Promise<void> {
               z.object({
                 id: z.string().uuid(),
                 orderIndex: z.number(),
-                prompt: z.string(),
+                prompt: z.string(),points:z.number(),
                 options: z.array(
                   z.object({
                     id: z.string().uuid(),
@@ -120,7 +132,7 @@ export async function assessmentRoutes(app: FastifyInstance): Promise<void> {
   r.post(
     "/learn/assessments/attempts/:attemptId/submit",
     {
-      preHandler: [authenticate],
+      preHandler: [authenticateAuthoritative],
       schema: {
         params: attemptIdParamsSchema,
         body: submitAttemptBodySchema,
@@ -137,11 +149,7 @@ export async function assessmentRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return submitAssessmentAttempt(
-        req.actor!,
-        req.params.attemptId,
-        req.body.answers,
-      );
+      return submitAssessmentAttempt(req.actor!, req.params.attemptId, req.body.answers);
     },
   );
 }

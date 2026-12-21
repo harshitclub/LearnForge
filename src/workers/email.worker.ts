@@ -1,6 +1,8 @@
+import { reminderRecipient } from "../modules/notifications/reminders.js";
 import { UnrecoverableError, Worker, type Job } from "bullmq";
 import type { PrismaClient } from "../generated/prisma/client.js";
 import {
+  renderCertificateEmail,
   renderInvitationEmail,
   renderPasswordResetEmail,
   renderVerificationEmail,
@@ -15,6 +17,8 @@ export interface EmailJobData {
   outboxEventId: string;
   organizationId: string | null;
   eventType:
+    | "SEND_REMINDER_EMAIL"
+    | "SEND_CERTIFICATE_EMAIL"
     | "SEND_INVITE_EMAIL"
     | "SEND_VERIFICATION_EMAIL"
     | "SEND_PASSWORD_RESET_EMAIL";
@@ -23,7 +27,7 @@ export interface EmailJobData {
 
 export async function processEmailJob(
   prisma: PrismaClient,
-  job: Job<EmailJobData>,
+  job: Pick<Job<EmailJobData>, "data">,
   sendOverride?: (msg: {
     to: string;
     subject: string;
@@ -32,7 +36,20 @@ export async function processEmailJob(
   }) => Promise<{ messageId?: string }>,
 ): Promise<void> {
   const { outboxEventId, organizationId, eventType, payload } = job.data;
-  const recipientEmail = String(payload.recipientEmail ?? payload.email ?? "");
+  const reminder =
+    eventType === "SEND_REMINDER_EMAIL" && organizationId
+      ? await prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT set_config('app.current_org_id',${organizationId},true)`;
+          return reminderRecipient(
+            tx,
+            organizationId,
+            String(payload.notificationId),
+          );
+        })
+      : undefined;
+  if (eventType === "SEND_REMINDER_EMAIL" && !reminder) return;
+  const recipientEmail =
+    reminder?.email ?? String(payload.recipientEmail ?? payload.email ?? "");
   if (!recipientEmail) {
     throw new UnrecoverableError("Missing recipient email in outbox payload");
   }
@@ -50,7 +67,26 @@ export async function processEmailJob(
   let rendered: { subject: string; html: string; text: string };
   let templateName = "unknown";
 
-  if (eventType === "SEND_INVITE_EMAIL") {
+  if (reminder) {
+    templateName = "training-reminder";
+    const url = env.FRONTEND_ORIGIN + "/learn/courses/" + reminder.courseId;
+    const safe = reminder.message
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;");
+    rendered = {
+      subject: "3aLearn training reminder",
+      text: reminder.message + "\n" + url,
+      html: "<p>" + safe + '</p><a href="' + url + '">View course</a>',
+    };
+  } else if (eventType === "SEND_CERTIFICATE_EMAIL") {
+    templateName = "certificate-issued";
+    rendered = await renderCertificateEmail(
+      env.FRONTEND_ORIGIN +
+        "/verify/" +
+        encodeURIComponent(String(payload.verificationCode)),
+    );
+  } else if (eventType === "SEND_INVITE_EMAIL") {
     templateName = "user-invitation";
     const token = decryptSensitiveText(String(payload.encryptedToken));
     const acceptUrl = `${env.FRONTEND_ORIGIN}/accept-invite?token=${encodeURIComponent(token)}`;
@@ -73,7 +109,9 @@ export async function processEmailJob(
     const resetUrl = `${env.FRONTEND_ORIGIN}/reset-password?token=${encodeURIComponent(token)}`;
     rendered = await renderPasswordResetEmail({ resetUrl });
   } else {
-    throw new UnrecoverableError(`Unsupported email eventType: ${String(eventType)}`);
+    throw new UnrecoverableError(
+      `Unsupported email eventType: ${String(eventType)}`,
+    );
   }
 
   const delivery = await prisma.$transaction(async (tx) => {

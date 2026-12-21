@@ -81,6 +81,13 @@ services:
       echo 'MinIO private bucket lms-private-dev initialized'
       "
 
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
   prometheus:
     image: prom/prometheus:latest
     container_name: lms-prometheus
@@ -88,6 +95,7 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
+      - ./grafana/alerts:/etc/prometheus/rules:ro
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
     extra_hosts:
@@ -103,6 +111,8 @@ services:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
     volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/learnforge-dashboards:ro
       - grafana_data:/var/lib/grafana
     depends_on:
       - prometheus

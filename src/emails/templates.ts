@@ -108,7 +108,8 @@ export async function renderInvitationEmail(params: {
     bodyText: `You have been invited as ${params.role}. Click below to set your password and activate your workspace account.`,
     ctaLabel: "Accept Invitation",
     ctaUrl: params.acceptUrl,
-    footerNote: "This invitation expires in 72 hours. If you did not expect this email, you can ignore it.",
+    footerNote:
+      "This invitation expires in 72 hours. If you did not expect this email, you can ignore it.",
   });
   const html = await render(el);
   const text = `Join ${params.organizationName} on LearnForge (${params.role}): ${params.acceptUrl}`;
@@ -140,12 +141,27 @@ export async function renderPasswordResetEmail(params: {
   const el = React.createElement(LearnForgeEmail, {
     preview: subject,
     heading: "Reset your password",
-    bodyText: "We received a request to reset your LearnForge password. Use the button below to choose a new password.",
+    bodyText:
+      "We received a request to reset your LearnForge password. Use the button below to choose a new password.",
     ctaLabel: "Reset Password",
     ctaUrl: params.resetUrl,
-    footerNote: "This link expires in 30 minutes. If you did not request a reset, ignore this email.",
+    footerNote:
+      "This link expires in 30 minutes. If you did not request a reset, ignore this email.",
   });
   const html = await render(el);
   const text = `Reset your LearnForge password: ${params.resetUrl}`;
   return { subject, html, text };
+}
+
+export async function renderCertificateEmail(verifyUrl: string) {
+  const subject = "Your LearnForge certificate is ready";
+  const el = React.createElement(LearnForgeEmail, {
+    preview: subject,
+    heading: subject,
+    bodyText: "Sign in to download your certificate.",
+    ctaLabel: "Verify certificate",
+    ctaUrl: verifyUrl,
+    footerNote: "LearnForge",
+  });
+  return { subject, html: await render(el), text: subject + " " + verifyUrl };
 }

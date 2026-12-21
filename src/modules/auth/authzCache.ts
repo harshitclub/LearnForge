@@ -10,7 +10,6 @@ export interface CachedUserAuthz {
   role: ActorRole;
   tokenVersion: number;
   organizationId: string;
-  mfaEnabled: boolean;
 }
 
 export interface CachedOrgAuthz {
@@ -120,7 +119,6 @@ export async function getUserAuthzState(
         role: true,
         tokenVersion: true,
         organizationId: true,
-        mfaEnabled: true,
       },
     });
   });
@@ -132,7 +130,6 @@ export async function getUserAuthzState(
     role: user.role,
     tokenVersion: user.tokenVersion,
     organizationId: user.organizationId,
-    mfaEnabled: user.mfaEnabled,
   };
 
   await safeVersionedCacheSet(

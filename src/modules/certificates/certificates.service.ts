@@ -1,21 +1,23 @@
-import {
-  withSuperAdminBypassTx,
-  withTenantTx,
-  type TxClient,
-} from "../../infra/prisma.js";
+import { withSuperAdminBypassTx, withTenantTx, type TxClient } from "../../infra/prisma.js";
 import { createPresignedGetUrl } from "../../infra/storage.js";
 import { ConflictError, NotFoundError } from "../../shared/errors/AppError.js";
 import { writeOutboxEvent } from "../../shared/outbox/outbox.js";
-import type { AuthenticatedActor } from "../../shared/plugins/tenant.js";
+import { resolveTenantContext, type AuthenticatedActor } from "../../shared/plugins/tenant.js";
 
-export async function listLearnerCertificates(actor: AuthenticatedActor) {
+export async function listLearnerCertificates(
+  actor: AuthenticatedActor,
+  page: import("../../shared/pagination.js").PageQuery & { id?: string } = { limit: 50 },
+) {
   const certs = await withTenantTx(actor.organizationId, (tx) =>
     tx.certificate.findMany({
       where: {
         organizationId: actor.organizationId,
         userId: actor.userId,
+        id: page.id,
       },
-      orderBy: { createdAt: "desc" },
+      ...(page.cursor ? { cursor: { id: page.cursor }, skip: 1 } : {}),
+      take: page.limit,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     }),
   );
 
@@ -37,7 +39,7 @@ export async function listLearnerCertificates(actor: AuthenticatedActor) {
         recipientName: String(snap.recipientName ?? ""),
         organizationName: String(snap.organizationName ?? ""),
         courseTitle: String(snap.courseTitle ?? ""),
-        scorePercent: Number(snap.scorePercent ?? 0),
+        scorePercent: snap.scorePercent==null?null:Number(snap.scorePercent),
         issuedAt: c.issuedAt?.toISOString() ?? null,
         downloadUrl,
       };
@@ -45,7 +47,12 @@ export async function listLearnerCertificates(actor: AuthenticatedActor) {
   );
 }
 
-export async function listAdminCertificates(actor: AuthenticatedActor) {
+export async function listAdminCertificates(
+  actor: AuthenticatedActor,
+  page: import("../../shared/pagination.js").PageQuery & { organizationId?: string } = { limit: 50 },
+) {
+  const organizationId = actor.role === "SUPER_ADMIN" && !page.organizationId
+    ? undefined : resolveTenantContext(actor, page.organizationId);
   const runInTx = <T>(fn: (tx: TxClient) => Promise<T>) =>
     actor.role === "SUPER_ADMIN"
       ? withSuperAdminBypassTx(fn)
@@ -53,12 +60,10 @@ export async function listAdminCertificates(actor: AuthenticatedActor) {
 
   const certs = await runInTx((tx) =>
     tx.certificate.findMany({
-      where:
-        actor.role === "SUPER_ADMIN"
-          ? {}
-          : { organizationId: actor.organizationId },
-      orderBy: { createdAt: "desc" },
-      take: 100,
+      where: { organizationId },
+      ...(page.cursor ? { cursor: { id: page.cursor }, skip: 1 } : {}),
+      take: page.limit,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     }),
   );
 
@@ -72,7 +77,7 @@ export async function listAdminCertificates(actor: AuthenticatedActor) {
       recipientName: String(snap.recipientName ?? ""),
       organizationName: String(snap.organizationName ?? ""),
       courseTitle: String(snap.courseTitle ?? ""),
-      scorePercent: Number(snap.scorePercent ?? 0),
+      scorePercent: snap.scorePercent==null?null:Number(snap.scorePercent),
       regenerationCount: c.regenerationCount,
       issuedAt: c.issuedAt?.toISOString() ?? null,
     };
@@ -100,20 +105,19 @@ export async function regenerateCertificate(
       throw new NotFoundError("CERTIFICATE_NOT_FOUND", "Certificate not found");
     }
     if (cert.status === "REVOKED") {
-      throw new ConflictError(
-        "CERTIFICATE_REVOKED",
-        "Revoked certificates cannot be regenerated",
-      );
+      throw new ConflictError("CERTIFICATE_REVOKED", "Revoked certificates cannot be regenerated");
     }
 
+    if (!["ISSUED", "FAILED"].includes(cert.status))
+      throw new ConflictError("GENERATION_IN_PROGRESS", "Certificate generation is not finished");
     const oldSnap = (cert.snapshot ?? {}) as Record<string, unknown>;
     const newSnap = {
       ...oldSnap,
       recipientName: input.recipientName,
     };
 
-    const updated = await tx.certificate.update({
-      where: { id: cert.id },
+    const [updated] = await tx.certificate.updateManyAndReturn({
+      where: { id: cert.id, status: cert.status, regenerationCount: cert.regenerationCount },
       data: {
         status: "PENDING_GENERATION",
         snapshot: newSnap,
@@ -122,11 +126,13 @@ export async function regenerateCertificate(
       },
     });
 
+    if (!updated) throw new ConflictError("CERTIFICATE_CHANGED", "Certificate status changed");
     await writeOutboxEvent(tx, {
       organizationId: cert.organizationId,
       eventType: "GENERATE_CERTIFICATE_PDF",
       payload: {
         certificateId: cert.id,
+        regenerationCount: updated.regenerationCount,
         organizationId: cert.organizationId,
       },
     });
@@ -170,8 +176,8 @@ export async function revokeCertificate(
     }
 
     const now = new Date();
-    const updated = await tx.certificate.update({
-      where: { id: cert.id },
+    const [updated] = await tx.certificate.updateManyAndReturn({
+      where: { id: cert.id, status: { not: "REVOKED" } },
       data: {
         status: "REVOKED",
         revokedAt: now,
@@ -180,6 +186,7 @@ export async function revokeCertificate(
       },
     });
 
+    if (!updated) throw new ConflictError("CERTIFICATE_REVOKED", "Already revoked");
     await tx.auditLog.create({
       data: {
         organizationId: cert.organizationId,

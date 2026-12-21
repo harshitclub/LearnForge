@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: LearnForge
+    type: file
+    options:
+      path: /var/lib/learnforge-dashboards

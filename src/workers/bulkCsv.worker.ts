@@ -1,3 +1,5 @@
+import { mapInvitation } from "../modules/teams/directory.js";
+import { AppError } from "../shared/errors/AppError.js";
 import { parse } from "csv-parse/sync";
 import { UnrecoverableError, Worker, type Job } from "bullmq";
 import { z } from "zod";
@@ -23,6 +25,31 @@ export interface BulkCsvJobData {
 const emailValidator = z.string().trim().email();
 
 export async function processBulkCsvJob(
+  prisma: PrismaClient,
+  job: Job<BulkCsvJobData>,
+  csvOverride?: string,
+) {
+  try {
+    await importRows(prisma, job, csvOverride);
+  } catch (err) {
+    const id = job.data.payload?.bulkImportJobId;
+    if (
+      id &&
+      (err instanceof UnrecoverableError ||
+        (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1))
+    ) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.bypass_rls','true',true)`;
+        await tx.bulkImportJob.updateMany({
+          where: { id, status: { in: ["PENDING", "PROCESSING"] } },
+          data: { status: "FAILED" },
+        });
+      });
+    }
+    throw err;
+  }
+}
+async function importRows(
   prisma: PrismaClient,
   job: Job<BulkCsvJobData>,
   csvOverride?: string,
@@ -55,10 +82,6 @@ export async function processBulkCsvJob(
           creator.organizationId === jobRecord.organizationId));
 
     if (!isAuthorized) {
-      await tx.bulkImportJob.update({
-        where: { id: jobRecord.id },
-        data: { status: "FAILED" },
-      });
       throw new UnrecoverableError(
         "BulkImportJob creator is missing, inactive, or unauthorized for organization",
       );
@@ -86,13 +109,30 @@ export async function processBulkCsvJob(
     };
   });
 
-  const rawCsv = csvOverride ?? (await getStorageObjectText(verified.r2ObjectKey));
-  const records = parse(rawCsv, {
-    columns: true,
-    skip_empty_lines: true,
-    trim: true,
-  }) as Array<Record<string, string>>;
+  const rawCsv =
+    csvOverride ?? (await getStorageObjectText(verified.r2ObjectKey));
+  let records: Record<string, string>[];
+  try {
+    records = parse(rawCsv, {
+      columns: (headers: string[]) =>
+        headers.map((h) => h.trim().toLowerCase()),
+      skip_empty_lines: true,
+      trim: true,
+      bom: true,
+    });
+    if (!records.length || !("email" in records[0]! || "Email" in records[0]!))
+      throw Error();
+  } catch {
+    throw new UnrecoverableError("Invalid CSV or missing email column");
+  }
 
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
+    await tx.bulkImportJob.update({
+      where: { id: bulkImportJobId },
+      data: { totalRows: records.length },
+    });
+  });
   for (let idx = 0; idx < records.length; idx++) {
     const rowNumber = idx + 1;
     // Resume safely: skip rows already persisted on a prior attempt
@@ -106,7 +146,7 @@ export async function processBulkCsvJob(
     try {
       const parsedEmail = emailValidator.safeParse(email);
       if (!parsedEmail.success) {
-        throw new Error("Invalid email format");
+        throw new AppError(400, "INVALID_EMAIL", "Invalid email format");
       }
 
       await prisma.$transaction(async (tx) => {
@@ -118,12 +158,18 @@ export async function processBulkCsvJob(
         });
         if (existingRow) return;
 
-        await inviteUserInTx(tx, verified.actor, {
+        const invite = await inviteUserInTx(tx, verified.actor, {
           email: parsedEmail.data,
           role: "EMPLOYEE",
           organizationId: verified.organizationId,
         });
 
+        await mapInvitation(
+          tx,
+          verified.organizationId,
+          invite.id,
+          records[idx]!,
+        );
         await tx.bulkImportRow.create({
           data: {
             jobId: bulkImportJobId,
@@ -132,22 +178,31 @@ export async function processBulkCsvJob(
             status: "INVITED",
           },
         });
+        await tx.bulkImportJob.update({
+          where: { id: bulkImportJobId },
+          data: { processedRows: { increment: 1 } },
+        });
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to invite row";
+      if (!(err instanceof AppError) || err.statusCode >= 500) throw err;
+      const message = err.message;
       await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT set_config('app.bypass_rls', 'true', true)`;
-        await tx.bulkImportRow.upsert({
-          where: { jobId_rowNumber: { jobId: bulkImportJobId, rowNumber } },
-          create: {
+        const saved = await tx.bulkImportRow.createMany({
+          skipDuplicates: true,
+          data: {
             jobId: bulkImportJobId,
             rowNumber,
             email: email || `(row ${rowNumber})`,
             status: "FAILED",
             error: message.slice(0, 500),
           },
-          update: {},
         });
+        if (saved.count)
+          await tx.bulkImportJob.update({
+            where: { id: bulkImportJobId },
+            data: { failedRows: { increment: 1 } },
+          });
       });
     }
   }
@@ -176,7 +231,9 @@ export async function processBulkCsvJob(
   });
 }
 
-export function createBulkCsvWorker(prisma: PrismaClient): Worker<BulkCsvJobData> {
+export function createBulkCsvWorker(
+  prisma: PrismaClient,
+): Worker<BulkCsvJobData> {
   return new Worker<BulkCsvJobData>(
     BULK_CSV_QUEUE_NAME,
     async (job) => processBulkCsvJob(prisma, job),

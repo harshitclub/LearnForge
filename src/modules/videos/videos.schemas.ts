@@ -3,7 +3,11 @@ import { z } from "zod";
 export const initVideoUploadBodySchema = z.strictObject({
   title: z.string().trim().min(2).max(160),
   contentType: z.literal("video/mp4"),
-  expectedBytes: z.number().int().positive().max(2 * 1024 * 1024 * 1024),
+  expectedBytes: z
+    .number()
+    .int()
+    .positive()
+    .max(2 * 1024 * 1024 * 1024),
   durationSeconds: z.number().int().positive().max(14_400).default(300),
 });
 

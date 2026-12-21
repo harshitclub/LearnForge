@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { distinctAnswers } from "./assessments.schemas.js";
+import { lockDraft } from "../courses/draft.js";
+import { requireLicense } from "../enrollments/enrollments.service.js";
+import { issueCertificate } from "../certificates/issue.js";
 import { withSuperAdminBypassTx, withTenantTx } from "../../infra/prisma.js";
 import {
   AppError,
@@ -6,7 +9,7 @@ import {
   ForbiddenError,
   NotFoundError,
 } from "../../shared/errors/AppError.js";
-import { writeOutboxEvent } from "../../shared/outbox/outbox.js";
+
 import type { AuthenticatedActor } from "../../shared/plugins/tenant.js";
 
 export async function upsertDraftAssessment(
@@ -20,11 +23,19 @@ export async function upsertDraftAssessment(
     questions: Array<{
       orderIndex: number;
       prompt: string;
+      points?: number;
+      explanation?: string;
       options: Array<{ label: string; isCorrect: boolean }>;
     }>;
   },
 ) {
   for (const q of input.questions) {
+    if (!distinctAnswers(q.options))
+      throw new AppError(
+        400,
+        "DUPLICATE_OPTIONS",
+        `Question ${q.orderIndex} must have distinct answer choices.`,
+      );
     const correctCount = q.options.filter((o) => o.isCorrect).length;
     if (correctCount !== 1) {
       throw new AppError(
@@ -36,12 +47,16 @@ export async function upsertDraftAssessment(
   }
 
   return withSuperAdminBypassTx(async (tx) => {
+    await lockDraft(tx, courseId, courseVersionId);
     const cv = await tx.courseVersion.findFirst({
       where: { id: courseVersionId, courseId },
       include: { assessmentVer: true },
     });
     if (!cv) {
-      throw new NotFoundError("COURSE_VERSION_NOT_FOUND", "Course version not found");
+      throw new NotFoundError(
+        "COURSE_VERSION_NOT_FOUND",
+        "Course version not found",
+      );
     }
     if (cv.assessmentVer?.status === "PUBLISHED") {
       throw new ConflictError(
@@ -84,6 +99,8 @@ export async function upsertDraftAssessment(
           create: input.questions.map((q) => ({
             orderIndex: q.orderIndex,
             prompt: q.prompt,
+            points: q.points ?? 1,
+            explanation: q.explanation ?? "",
             options: {
               create: q.options.map((o) => ({
                 label: o.label,
@@ -103,7 +120,11 @@ export async function upsertDraftAssessment(
         action: "ASSESSMENT_VERSION_SAVED",
         targetType: "AssessmentVersion",
         targetId: av.id,
-        metadata: { courseId, courseVersionId, questionCount: av.questions.length },
+        metadata: {
+          courseId,
+          courseVersionId,
+          questionCount: av.questions.length,
+        },
       },
     });
 
@@ -127,18 +148,37 @@ export async function publishAssessmentVersion(
   courseVersionId: string,
 ) {
   return withSuperAdminBypassTx(async (tx) => {
+    await lockDraft(tx, courseId, courseVersionId);
     const av = await tx.assessmentVersion.findFirst({
       where: { courseVersionId, assessment: { courseId } },
-      include: { questions: { select: { id: true } } },
+      include: {
+        questions: { select: { options: { select: { label: true } } } },
+      },
     });
     if (!av) {
-      throw new NotFoundError("ASSESSMENT_NOT_FOUND", "Assessment version not found");
+      throw new NotFoundError(
+        "ASSESSMENT_NOT_FOUND",
+        "Assessment version not found",
+      );
     }
     if (av.status === "PUBLISHED") {
-      throw new ConflictError("ASSESSMENT_ALREADY_PUBLISHED", "Already published");
+      throw new ConflictError(
+        "ASSESSMENT_ALREADY_PUBLISHED",
+        "Already published",
+      );
     }
+    if (av.questions.some((q) => !distinctAnswers(q.options)))
+      throw new AppError(
+        400,
+        "DUPLICATE_OPTIONS",
+        "Use distinct answer choices before publishing.",
+      );
     if (av.questions.length === 0) {
-      throw new AppError(400, "ASSESSMENT_EMPTY", "Assessment has no questions");
+      throw new AppError(
+        400,
+        "ASSESSMENT_EMPTY",
+        "Assessment has no questions",
+      );
     }
 
     const updated = await tx.assessmentVersion.update({
@@ -165,6 +205,111 @@ export async function publishAssessmentVersion(
   });
 }
 
+// Read-only recovery after a refresh or a lost start/submit response.
+// Select public question fields explicitly. Never serialize gradingSnapshot.
+export function learnerAssessment(
+  actor: AuthenticatedActor,
+  target: { courseId: string } | { attemptId: string },
+) {
+  const { organizationId, userId } = actor;
+  return withTenantTx(organizationId, async (tx) => {
+    const requested = "attemptId" in target;
+    const enrollment = await tx.courseEnrollment.findFirst({
+      where: {
+        organizationId,
+        userId,
+        status: { in: ["ACTIVE", "COMPLETED"] },
+        ...(requested
+          ? {
+              courseVersion: {
+                assessmentVer: {
+                  attempts: {
+                    some: { id: target.attemptId, userId, organizationId },
+                  },
+                },
+              },
+            }
+          : { courseId: target.courseId }),
+      },
+      select: {
+        courseId: true,
+        status: true,
+        courseVersion: {
+          select: {
+            course: { select: { title: true } },
+            assessmentVer: {
+              select: {
+                id: true,
+                status: true,
+                maxAttempts: true,
+                timeLimitMinutes: true,
+                passingScorePercent: true,
+                _count: { select: { questions: true } },
+                attempts: {
+                  where: { organizationId, userId },
+                  orderBy: { startedAt: "desc" },
+                  select: {
+                    id: true,
+                    status: true,
+                    expiresAt: true,
+                    scorePercent: true,
+                    passed: true,
+                    certificate: { select: { id: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const version = enrollment?.courseVersion.assessmentVer;
+    if (!enrollment || version?.status !== "PUBLISHED")
+      throw new NotFoundError(
+        "ASSESSMENT_UNAVAILABLE",
+        "Assessment unavailable",
+      );
+    await requireLicense(tx, organizationId, enrollment.courseId);
+    const now = new Date();
+    const attempts = version.attempts.map((a) => ({
+      ...a,
+      status:
+        a.status === "IN_PROGRESS" && a.expiresAt <= now ? "EXPIRED" : a.status,
+    }));
+    const current = requested
+      ? attempts.find((a) => a.id === target.attemptId)
+      : undefined;
+    const questions =
+      current?.status === "IN_PROGRESS"
+        ? await tx.question.findMany({
+            where: { assessmentVersionId: version.id },
+            orderBy: { orderIndex: "asc" },
+            select: {
+              id: true,
+              prompt: true,
+              points: true,
+              options: {
+                select: { id: true, label: true },
+                orderBy: { id: "asc" },
+              },
+            },
+          })
+        : [];
+    return {
+      courseId: enrollment.courseId,
+      title: enrollment.courseVersion.course.title,
+      completed: enrollment.status === "COMPLETED",
+      serverTime: now.toISOString(),
+      timeLimitMinutes: version.timeLimitMinutes,
+      maxAttempts: version.maxAttempts,
+      passingScorePercent: version.passingScorePercent,
+      questionCount: version._count.questions,
+      attempts,
+      questions,
+    };
+  });
+}
+
 export async function startAssessmentAttempt(
   actor: AuthenticatedActor,
   courseId: string,
@@ -172,6 +317,7 @@ export async function startAssessmentAttempt(
   const now = new Date();
 
   return withTenantTx(actor.organizationId, async (tx) => {
+    await requireLicense(tx, actor.organizationId, courseId);
     // Serialize concurrent attempt creation by locking CourseEnrollment FOR UPDATE
     const locked = await tx.$queryRaw<
       Array<{ id: string; status: string; course_version_id: string }>
@@ -194,7 +340,10 @@ export async function startAssessmentAttempt(
 
     // Verify all required playlist videos reached 90% completion in durable PostgreSQL
     const requiredVideos = await tx.courseVersionVideo.findMany({
-      where: { courseVersionId: enrollment.course_version_id, isRequired: true },
+      where: {
+        courseVersionId: enrollment.course_version_id,
+        isRequired: true,
+      },
       select: { videoId: true },
     });
 
@@ -304,15 +453,11 @@ export async function startAssessmentAttempt(
         id: q.id,
         orderIndex: q.orderIndex,
         prompt: q.prompt,
+        points: q.points,
         options: q.options,
       })),
     };
   });
-}
-
-function generateVerificationCode(): string {
-  const raw = randomUUID().replace(/-/g, "").toUpperCase();
-  return `LF-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
 }
 
 export async function submitAssessmentAttempt(
@@ -323,6 +468,19 @@ export async function submitAssessmentAttempt(
   const now = new Date();
 
   const result = await withTenantTx(actor.organizationId, async (tx) => {
+    // Match start's lock order so expiring an old attempt cannot deadlock with submit.
+    const current = await tx.assessmentAttempt.findFirst({
+      where: { id: attemptId, userId: actor.userId },
+      select: { assessmentVersion: { select: { courseVersionId: true } } },
+    });
+    if (!current)
+      throw new NotFoundError(
+        "ATTEMPT_NOT_FOUND",
+        "Assessment attempt not found",
+      );
+    const [enrollment] = await tx.$queryRaw<
+      Array<{ id: string }>
+    >`SELECT id FROM "CourseEnrollment" WHERE organization_id=${actor.organizationId}::uuid AND user_id=${actor.userId}::uuid AND course_version_id=${current.assessmentVersion.courseVersionId}::uuid AND status='ACTIVE' FOR UPDATE`;
     // Lock attempt row FOR UPDATE to prevent duplicate simultaneous submissions
     const lockedAttempt = await tx.$queryRaw<
       Array<{
@@ -343,7 +501,10 @@ export async function submitAssessmentAttempt(
 
     const attempt = lockedAttempt[0];
     if (!attempt || attempt.user_id !== actor.userId) {
-      throw new NotFoundError("ATTEMPT_NOT_FOUND", "Assessment attempt not found");
+      throw new NotFoundError(
+        "ATTEMPT_NOT_FOUND",
+        "Assessment attempt not found",
+      );
     }
 
     if (attempt.status !== "IN_PROGRESS") {
@@ -374,14 +535,8 @@ export async function submitAssessmentAttempt(
       },
     });
 
-    const enrollment = await tx.courseEnrollment.findFirst({
-      where: {
-        organizationId: actor.organizationId,
-        userId: actor.userId,
-        courseVersionId: av.courseVersionId,
-        status: "ACTIVE",
-      },
-    });
+    await requireLicense(tx, actor.organizationId, av.assessment.courseId);
+
     if (!enrollment) {
       throw new ForbiddenError(
         "ENROLLMENT_NOT_ACTIVE",
@@ -390,27 +545,52 @@ export async function submitAssessmentAttempt(
     }
 
     const answerMap = new Map(answers.map((a) => [a.questionId, a.optionId]));
-    let correctCount = 0;
+    if (
+      answerMap.size !== answers.length ||
+      answers.some(
+        (a) =>
+          !av.questions
+            .find((q) => q.id === a.questionId)
+            ?.options.some((o) => o.id === a.optionId),
+      )
+    )
+      throw new AppError(
+        400,
+        "INVALID_ANSWERS",
+        "Use one valid option per question",
+      );
+    let correctCount = 0,
+      earnedPoints = 0,
+      totalPoints = 0;
 
     const breakdown = av.questions.map((q) => {
       const selectedOptionId = answerMap.get(q.id) ?? null;
       const correctOption = q.options.find((o) => o.isCorrect);
       const isCorrect = Boolean(
-        selectedOptionId && correctOption && selectedOptionId === correctOption.id,
+        selectedOptionId &&
+        correctOption &&
+        selectedOptionId === correctOption.id,
       );
-      if (isCorrect) correctCount++;
+      totalPoints += q.points;
+      if (isCorrect) {
+        correctCount++;
+        earnedPoints += q.points;
+      }
       return {
         questionId: q.id,
         selectedOptionId,
+        points: q.points,
         correctOptionId: correctOption?.id ?? null,
         isCorrect,
       };
     });
 
     const scorePercent = Math.round(
-      (correctCount / Math.max(1, av.questions.length)) * 100,
+      (earnedPoints / Math.max(1, totalPoints)) * 100,
     );
-    const passed = scorePercent >= av.passingScorePercent;
+    const passed =
+      av.questions.length > 0 &&
+      earnedPoints * 100 >= av.passingScorePercent * totalPoints;
 
     await tx.assessmentAttempt.update({
       where: { id: attempt.id },
@@ -420,6 +600,8 @@ export async function submitAssessmentAttempt(
         passed,
         gradingSnapshot: {
           correctCount,
+          earnedPoints,
+          totalPoints,
           totalQuestions: av.questions.length,
           passingScorePercent: av.passingScorePercent,
           breakdown,
@@ -432,67 +614,23 @@ export async function submitAssessmentAttempt(
     let verificationCode: string | null = null;
 
     if (passed) {
-      const existingCert = await tx.certificate.findUnique({
-        where: {
-          userId_courseVersionId: {
-            userId: actor.userId,
-            courseVersionId: av.courseVersionId,
-          },
-        },
-      });
-
-      if (existingCert) {
-        certificateId = existingCert.id;
-        verificationCode = existingCert.verificationCode;
-      } else {
-        const [userRow, orgRow] = await Promise.all([
-          tx.user.findUniqueOrThrow({
-            where: { id: actor.userId },
-            select: { fullName: true },
-          }),
-          tx.organization.findUniqueOrThrow({
-            where: { id: actor.organizationId },
-            select: { name: true },
-          }),
-        ]);
-
-        const code = generateVerificationCode();
-        const cert = await tx.certificate.create({
-          data: {
-            organizationId: actor.organizationId,
-            userId: actor.userId,
-            courseId: av.assessment.course.id,
-            courseVersionId: av.courseVersionId,
-            attemptId: attempt.id,
-            verificationCode: code,
-            status: "PENDING_GENERATION",
-            snapshot: {
-              recipientName: userRow.fullName,
-              organizationName: orgRow.name,
-              courseTitle: av.assessment.course.title,
-              scorePercent,
-              issuedDate: now.toISOString(),
-            },
-          },
-        });
-
-        await writeOutboxEvent(tx, {
+      const issued = await issueCertificate(
+        tx,
+        {
           organizationId: actor.organizationId,
-          eventType: "GENERATE_CERTIFICATE_PDF",
-          payload: {
-            certificateId: cert.id,
-            organizationId: actor.organizationId,
-          },
-        });
-
-        await tx.courseEnrollment.update({
-          where: { id: enrollment.id },
-          data: { status: "COMPLETED" },
-        });
-
-        certificateId = cert.id;
-        verificationCode = cert.verificationCode;
-      }
+          userId: actor.userId,
+          courseId: av.assessment.course.id,
+          courseVersionId: av.courseVersionId,
+          title: av.assessment.course.title,
+        },
+        { attemptId: attempt.id, scorePercent },
+      );
+      certificateId = issued.id;
+      verificationCode = issued.verificationCode;
+      await tx.courseEnrollment.update({
+        where: { id: enrollment.id },
+        data: { status: "COMPLETED" },
+      });
     }
 
     await tx.auditLog.create({

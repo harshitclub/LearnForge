@@ -13,7 +13,7 @@ export function buildProgressHashKey(params: {
  * Atomic Lua script for 20s heartbeat processing:
  * KEYS[1] = progressHashKey
  * KEYS[2] = dirtyZSetKey
- * ARGV = [sessionGeneration, seq, intervalStart, intervalEnd, positionSecs, nowMs, durationSeconds, orgId, userId, courseVersionId, videoId]
+ * ARGV = [sessionGeneration, seq, intervalStart, intervalEnd, positionSecs, nowMs, durationSeconds, orgId, userId, courseVersionId, videoId, playbackRate or seed, database snapshot, sessionId]
  *
  * Returns:
  *  {-1, 0, 0, 0} -> stale sessionGeneration
@@ -24,6 +24,7 @@ export const HEARTBEAT_LUA = `
 local hashKey = KEYS[1]
 local dirtyKey = KEYS[2]
 
+local seed = ARGV[12] == "seed"
 local reqGen = tonumber(ARGV[1])
 local reqSeq = tonumber(ARGV[2])
 local startPos = tonumber(ARGV[3])
@@ -39,17 +40,27 @@ end
 
 local lastSeq = tonumber(redis.call("HGET", hashKey, "lastSeq") or "0")
 local curRev = tonumber(redis.call("HGET", hashKey, "revision") or "0")
-local curUnique = tonumber(redis.call("HGET", hashKey, "uniqueWatchedSecs") or "0")
 local curCompleted = tonumber(redis.call("HGET", hashKey, "isCompleted") or "0")
 
-if curGen == reqGen and reqSeq <= lastSeq then
-  return {0, curUnique, curCompleted, curRev}
+-- Merge the durable intervals on cache misses and after direct PostgreSQL writes.
+local db=cjson.decode(ARGV[13])
+local dbAhead=db.revision>curRev
+local intervals=cjson.decode(redis.call("HGET",hashKey,"intervals") or "[]")
+for _,pair in ipairs(db.intervals) do table.insert(intervals,pair) end
+curCompleted=math.max(curCompleted,db.completed)
+curRev=math.max(curRev,db.revision)
+local previous=tonumber(redis.call("HGET",hashKey,"lastMs") or "0")
+if curGen ~= reqGen then lastSeq=0 previous=0 end
+lastSeq=math.max(lastSeq,db.seq)
+previous=math.max(previous,db.lastMs)
+local duplicate=reqSeq<=lastSeq
+if not seed and not duplicate and (endPos-startPos)*1000 > math.max(0,nowMs-previous)*tonumber(ARGV[12]) then
+ return {-2,0,0,0}
 end
-
-local intervalsRaw = redis.call("HGET", hashKey, "intervals")
-local intervals = {}
-if intervalsRaw and intervalsRaw ~= "" then
-  intervals = cjson.decode(intervalsRaw)
+if seed or duplicate then
+ startPos=0 endPos=0
+ posSecs=dbAhead and db.position or tonumber(redis.call("HGET",hashKey,"lastPositionSecs") or db.position)
+ reqSeq=lastSeq
 end
 
 if endPos > startPos then
@@ -79,38 +90,42 @@ for i = 1, #merged do
   uniqueSecs = uniqueSecs + (merged[i][2] - merged[i][1])
 end
 
-local threshold = math.floor(duration * 0.9)
+local threshold = math.ceil(duration * 0.9)
 local isCompleted = curCompleted
 if duration > 0 and uniqueSecs >= threshold then
   isCompleted = 1
 end
 
-local nextRev = curRev + 1
+local dirty=redis.call("HGET",hashKey,"dirty")=="1" or uniqueSecs>db.unique
+if not seed and duplicate and not dirty then return {0, uniqueSecs, isCompleted, curRev} end
+if not seed and not duplicate then dirty=true previous=nowMs end
+local nextRev=curRev
+if dirty then nextRev=curRev+1 end
 redis.call("HSET", hashKey,
   "organizationId", ARGV[8],
   "userId", ARGV[9],
   "courseVersionId", ARGV[10],
   "videoId", ARGV[11],
   "sessionGeneration", tostring(reqGen),
-  "lastSeq", tostring(reqSeq),
+  "lastSeq", tostring(reqSeq),"lastMs",tostring(previous),"sessionId",ARGV[14],
   "lastPositionSecs", tostring(posSecs),
-  "intervals", cjson.encode(merged),
+  "intervals", #merged == 0 and "[]" or cjson.encode(merged),
   "uniqueWatchedSecs", tostring(uniqueSecs),
   "isCompleted", tostring(isCompleted),
   "revision", tostring(nextRev),
-  "dirty", "1"
+  "dirty", dirty and "1" or "0"
 )
-redis.call("ZADD", dirtyKey, "NX", nowMs, hashKey)
+if dirty then redis.call("ZADD", dirtyKey, "NX", nowMs, hashKey) end
 redis.call("EXPIRE", hashKey, 14400)
 
-return {1, uniqueSecs, isCompleted, nextRev}
+return {duplicate and not seed and 0 or 1, uniqueSecs, isCompleted, nextRev,posSecs}
 `;
 
 /**
  * Atomic Lua script to acknowledge a flushed revision after PostgreSQL commit:
  * KEYS[1] = progressHashKey
  * KEYS[2] = dirtyZSetKey
- * ARGV[1] = flushedRevision
+ * ARGV = [flushedRevision, sessionGeneration]
  */
 export const ACK_LUA = `
 local hashKey = KEYS[1]
@@ -118,7 +133,7 @@ local dirtyKey = KEYS[2]
 local flushedRev = tonumber(ARGV[1])
 
 local curRev = tonumber(redis.call("HGET", hashKey, "revision") or "0")
-if curRev <= flushedRev then
+if curRev == flushedRev and redis.call("HGET",hashKey,"sessionGeneration")==ARGV[2] then
   redis.call("HSET", hashKey, "dirty", "0")
   redis.call("ZREM", dirtyKey, hashKey)
   return 1

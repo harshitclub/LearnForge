@@ -4,20 +4,13 @@ import {
   normalizeEmail,
   sha256Hex,
 } from "../../infra/crypto.js";
-import {
-  withSuperAdminBypassTx,
-  withTenantTx,
-  type TxClient,
-} from "../../infra/prisma.js";
+import { withSuperAdminBypassTx, withTenantTx, type TxClient } from "../../infra/prisma.js";
 import { ConflictError, NotFoundError } from "../../shared/errors/AppError.js";
 import { writeOutboxEvent } from "../../shared/outbox/outbox.js";
-import {
-  resolveTenantContext,
-  type AuthenticatedActor,
-} from "../../shared/plugins/tenant.js";
+import { resolveTenantContext, type AuthenticatedActor } from "../../shared/plugins/tenant.js";
 import { invalidateOrgAuthz } from "../auth/authzCache.js";
 import type { CreateOrgInput, UpdateOrgInput } from "./organizations.schemas.js";
-import { getOrgSeatStats } from "./seatAllocator.js";
+import { countConsumedEmployeeSeats,getOrgSeatStats } from "./seatAllocator.js";
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -132,10 +125,7 @@ export async function createOrganizationInTx(
   };
 }
 
-export async function listOrganizations(query: {
-  cursor?: string;
-  limit: number;
-}) {
+export async function listOrganizations(query: { cursor?: string; limit: number }) {
   return withSuperAdminBypassTx(async (tx) => {
     const orgs = await tx.organization.findMany({
       take: query.limit + 1,
@@ -146,10 +136,33 @@ export async function listOrganizations(query: {
 
     const hasMore = orgs.length > query.limit;
     const items = hasMore ? orgs.slice(0, query.limit) : orgs;
-    const nextCursor = hasMore ? items[items.length - 1]?.id ?? null : null;
+    const nextCursor = hasMore ? (items[items.length - 1]?.id ?? null) : null;
 
-    const data = await Promise.all(
-      items.map(async (org) => ({
+    const ids = items.map((o) => o.id);
+    const users = await tx.user.groupBy({
+      by: ["organizationId"],
+      where: {
+        organizationId: { in: ids },
+        role: "EMPLOYEE",
+        status: { in: ["ACTIVE", "PENDING_VERIFICATION"] },
+      },
+      _count: true,
+    });
+    const invites = await tx.invitation.groupBy({
+      by: ["organizationId"],
+      where: {
+        organizationId: { in: ids },
+        role: "EMPLOYEE",
+        status: "PENDING",
+        expiresAt: { gt: new Date() },
+      },
+      _count: true,
+    });
+    const data = items.map((org) => {
+      const activeEmployees = users.find((u) => u.organizationId === org.id)?._count ?? 0;
+      const pendingInvitations = invites.find((u) => u.organizationId === org.id)?._count ?? 0;
+      const consumedSeats = activeEmployees + pendingInvitations;
+      return {
         id: org.id,
         name: org.name,
         slug: org.slug,
@@ -157,26 +170,28 @@ export async function listOrganizations(query: {
         maxEmployees: org.maxEmployees,
         canUploadCourses: org.canUploadCourses,
         domains: org.domains.map((d) => d.domain),
-        seatStats: await getOrgSeatStats(tx, org.id, org.maxEmployees),
         createdAt: org.createdAt.toISOString(),
-      })),
-    );
+        seatStats: {
+          maxEmployees: org.maxEmployees,
+          activeEmployees,
+          pendingInvitations,
+          consumedSeats,
+          remainingSeats: Math.max(0, org.maxEmployees - consumedSeats),
+        },
+      };
+    });
 
     return { data, nextCursor };
   });
 }
 
-export async function getOrganization(
-  actor: AuthenticatedActor,
-  requestedOrgId?: string,
-) {
+export async function getOrganization(actor: AuthenticatedActor, requestedOrgId?: string) {
   const targetOrgId = resolveTenantContext(actor, requestedOrgId);
 
   const runner =
     actor.role === "SUPER_ADMIN"
       ? withSuperAdminBypassTx
-      : <T>(fn: Parameters<typeof withTenantTx<T>>[1]) =>
-          withTenantTx(targetOrgId, fn);
+      : <T>(fn: Parameters<typeof withTenantTx<T>>[1]) => withTenantTx(targetOrgId, fn);
 
   return runner(async (tx) => {
     const org = await tx.organization.findUnique({
@@ -209,9 +224,7 @@ export async function updateOrganization(
   input: UpdateOrgInput,
 ) {
   const updated = await withSuperAdminBypassTx(async (tx) => {
-    const rows = await tx.$queryRaw<
-      Array<{ id: string; max_employees: number; status: string }>
-    >`
+    const rows = await tx.$queryRaw<Array<{ id: string; max_employees: number; status: string }>>`
       SELECT id, max_employees, status
       FROM "Organization"
       WHERE id = ${orgId}::uuid
@@ -221,13 +234,17 @@ export async function updateOrganization(
       throw new NotFoundError("ORG_NOT_FOUND", "Organization not found");
     }
 
+    if(input.maxEmployees!==undefined && input.maxEmployees!==rows[0].max_employees){
+      const {consumedSeats}=await countConsumedEmployeeSeats(tx,orgId)
+      if(input.maxEmployees<consumedSeats)throw new ConflictError("SEATS_IN_USE","The seat limit is below current usage.")
+      const current=await tx.planChange.findFirst({where:{organizationId:orgId},orderBy:{createdAt:"desc"}})
+      if(current)await tx.planChange.create({data:{actorId:actor.userId,organizationId:orgId,name:current.name,renewAt:current.renewAt,seats:input.maxEmployees}})
+    }
     const org = await tx.organization.update({
       where: { id: orgId },
       data: {
         ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.maxEmployees !== undefined
-          ? { maxEmployees: input.maxEmployees }
-          : {}),
+        ...(input.maxEmployees !== undefined ? { maxEmployees: input.maxEmployees } : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.canUploadCourses !== undefined
           ? { canUploadCourses: input.canUploadCourses }

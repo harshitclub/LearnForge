@@ -3,7 +3,6 @@ import {
   createDecipheriv,
   createHash,
   randomBytes,
-  randomUUID,
 } from "node:crypto";
 import argon2 from "argon2";
 import jwt from "jsonwebtoken";
@@ -113,7 +112,7 @@ export interface AccessJwtPayload {
   orgId: string;
   role: ActorRole;
   tv: number;
-  mfaPending?: boolean;
+  sid?: string;
 }
 
 export function signAccessJwt(
@@ -129,37 +128,9 @@ export function verifyAccessJwt(token: string): AccessJwtPayload {
   const decoded = jwt.verify(token, getEnv().JWT_ACCESS_SECRET, {
     algorithms: ["HS256"],
   }) as Partial<AccessJwtPayload>;
-  if (decoded.typ !== "access" || !decoded.sub || !decoded.orgId) {
+  // Reject legacy setup-only tokens instead of upgrading their privileges.
+  if ("mfaPending" in decoded || decoded.typ !== "access" || !decoded.sub || !decoded.orgId) {
     throw new Error("Invalid access token type");
   }
   return decoded as AccessJwtPayload;
-}
-
-export interface MfaChallengePayload {
-  typ: "mfa_challenge";
-  sub: string;
-  jti: string;
-}
-
-export function signMfaChallengeJwt(userId: string): {
-  token: string;
-  jti: string;
-} {
-  const jti = randomUUID();
-  const token = jwt.sign(
-    { typ: "mfa_challenge", sub: userId, jti },
-    getEnv().JWT_ACCESS_SECRET,
-    { algorithm: "HS256", expiresIn: "5m" },
-  );
-  return { token, jti };
-}
-
-export function verifyMfaChallengeJwt(token: string): MfaChallengePayload {
-  const decoded = jwt.verify(token, getEnv().JWT_ACCESS_SECRET, {
-    algorithms: ["HS256"],
-  }) as Partial<MfaChallengePayload>;
-  if (decoded.typ !== "mfa_challenge" || !decoded.sub || !decoded.jti) {
-    throw new Error("Invalid MFA challenge token");
-  }
-  return decoded as MfaChallengePayload;
 }

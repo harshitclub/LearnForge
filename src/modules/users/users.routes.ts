@@ -1,3 +1,4 @@
+import {teamRoutes} from "../teams/routes.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -16,14 +17,75 @@ import {
 } from "./users.schemas.js";
 import {
   createBulkCsvImportJob,
+  getUserDetails,
+  listDirectory,
+  manageInvitation,
   getBulkCsvImportJob,
   inviteUserInTx,
+  updateUserProfile,
   updateUserStatus,
 } from "./users.service.js";
 
 export async function userRoutes(app: FastifyInstance): Promise<void> {
+  teamRoutes(app);
   const r = app.withTypeProvider<ZodTypeProvider>();
 
+  const admins = [
+    authenticateAuthoritative,
+    requireRole("SUPER_ADMIN", "CLIENT_ADMIN"),
+  ];
+  const orgQuery = z.strictObject({
+    organizationId: z.string().uuid().optional(),
+  });
+  const byId = {
+    preHandler: admins,
+    schema: { params: userIdParamsSchema, querystring: orgQuery },
+  };
+  for (const kind of ["users", "invitations", "enrollments"] as const) {
+    r.get(
+      "/" + kind,
+      {
+        preHandler: admins,
+        schema: {
+          querystring: orgQuery.extend({
+            overdue:z.literal("true").optional(),
+            cursor: z.string().uuid().optional(),
+            limit: z.coerce.number().int().min(1).max(100).default(20),
+          }),
+        },
+      },
+      async (req) => listDirectory(req.actor!, kind, req.query),
+    );
+  }
+  r.get("/users/:id", byId, async (req) =>
+    getUserDetails(req.actor!, req.params.id, req.query.organizationId),
+  );
+  r.patch(
+    "/users/:id",
+    {
+      preHandler: admins,
+      schema: {
+        params: userIdParamsSchema,
+        body: z.strictObject({
+          organizationId: z.string().uuid(),
+          fullName: z.string().trim().min(2).max(120),
+          email: z.string().trim().email().max(254).optional(),
+        }),
+      },
+    },
+    async (req) => updateUserProfile(req.actor!, req.params.id, req.body),
+  );
+  r.post("/invitations/:id/resend", byId, async (req) =>
+    manageInvitation(req.actor!, req.params.id, req.query.organizationId, true),
+  );
+  r.delete("/invitations/:id", byId, async (req) =>
+    manageInvitation(
+      req.actor!,
+      req.params.id,
+      req.query.organizationId,
+      false,
+    ),
+  );
   r.post(
     "/users/invite",
     {
@@ -37,7 +99,9 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req, reply) => {
-      const idempotencyKey = req.headers["idempotency-key"] as string | undefined;
+      const idempotencyKey = req.headers["idempotency-key"] as
+        | string
+        | undefined;
       const targetOrgId = resolveTenantContext(
         req.actor!,
         req.body.organizationId,
@@ -95,7 +159,13 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
           202: z.object({
             id: z.string().uuid(),
             organizationId: z.string().uuid(),
-            status: z.enum(["PENDING", "PROCESSING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]),
+            status: z.enum([
+              "PENDING",
+              "PROCESSING",
+              "COMPLETED",
+              "COMPLETED_WITH_ERRORS",
+              "FAILED",
+            ]),
             r2ObjectKey: z.string(),
             createdAt: z.string(),
           }),
@@ -117,16 +187,26 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       ],
       schema: {
         params: z.strictObject({ jobId: z.string().uuid() }),
-        querystring: z.strictObject({ organizationId: z.string().uuid().optional() }),
+        querystring: orgQuery.extend({
+          afterRow: z.coerce.number().int().min(0).default(0),
+          limit: z.coerce.number().int().min(1).max(100).default(50),
+        }),
         response: {
           200: z.object({
             id: z.string().uuid(),
             organizationId: z.string().uuid(),
-            status: z.enum(["PENDING", "PROCESSING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]),
+            status: z.enum([
+              "PENDING",
+              "PROCESSING",
+              "COMPLETED",
+              "COMPLETED_WITH_ERRORS",
+              "FAILED",
+            ]),
             totalRows: z.number(),
             processedRows: z.number(),
             failedRows: z.number(),
             createdAt: z.string(),
+            nextRow: z.number().nullable(),
             rows: z.array(
               z.object({
                 rowNumber: z.number(),
@@ -144,6 +224,8 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
         req.actor!,
         req.params.jobId,
         req.query.organizationId,
+        req.query.afterRow,
+        req.query.limit,
       );
     },
   );

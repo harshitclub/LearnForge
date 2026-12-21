@@ -1,11 +1,10 @@
+import { pageQuery } from "../../shared/pagination.js";
+import {resourceRoutes} from "./resources.js";
+import {editorRoutes} from "./editor.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import {
-  authenticate,
-  authenticateAuthoritative,
-  requireRole,
-} from "../../shared/plugins/auth.js";
+import { authenticate, authenticateAuthoritative, requireRole } from "../../shared/plugins/auth.js";
 import {
   accessOrgParamsSchema,
   courseIdParamsSchema,
@@ -17,6 +16,7 @@ import {
   createCourse,
   createCourseVersion,
   getCourseDetail,
+  getAuthoringVersion,
   grantCourseAccess,
   listCourses,
   publishCourseVersion,
@@ -31,6 +31,7 @@ const versionResponseSchema = z.object({
 });
 
 export async function courseRoutes(app: FastifyInstance): Promise<void> {
+  editorRoutes(app);resourceRoutes(app);
   const r = app.withTypeProvider<ZodTypeProvider>();
 
   r.post(
@@ -61,6 +62,7 @@ export async function courseRoutes(app: FastifyInstance): Promise<void> {
     {
       preHandler: [authenticate, requireRole("SUPER_ADMIN", "CLIENT_ADMIN")],
       schema: {
+        querystring: pageQuery,
         response: {
           200: z.array(
             z.object({
@@ -76,7 +78,7 @@ export async function courseRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return listCourses(req.actor!);
+      return listCourses(req.actor!, req.query);
     },
   );
 
@@ -100,6 +102,19 @@ export async function courseRoutes(app: FastifyInstance): Promise<void> {
     },
     async (req) => {
       return getCourseDetail(req.actor!, req.params.courseId);
+    },
+  );
+
+  // This response contains the answer key. Never expose it through the client catalog.
+  r.get(
+    "/courses/:courseId/versions/:versionId",
+    {
+      preHandler: [authenticateAuthoritative, requireRole("SUPER_ADMIN")],
+      schema: { params: versionParamsSchema },
+    },
+    async (req, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      return getAuthoringVersion(req.params.courseId, req.params.versionId);
     },
   );
 
@@ -132,11 +147,7 @@ export async function courseRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return publishCourseVersion(
-        req.actor!,
-        req.params.courseId,
-        req.params.versionId,
-      );
+      return publishCourseVersion(req.actor!, req.params.courseId, req.params.versionId);
     },
   );
 
@@ -177,11 +188,7 @@ export async function courseRoutes(app: FastifyInstance): Promise<void> {
       },
     },
     async (req) => {
-      return revokeCourseAccess(
-        req.actor!,
-        req.params.courseId,
-        req.params.organizationId,
-      );
+      return revokeCourseAccess(req.actor!, req.params.courseId, req.params.organizationId);
     },
   );
 }

@@ -1,0 +1,18 @@
+# Used only alongside docker-compose.dev.yml by npm run verify:local.
+services:
+  mailpit:
+    ports: !override ["127.0.0.1::1025", "127.0.0.1::8025"]
+  postgres:
+    container_name: ${COMPOSE_PROJECT_NAME}-pg
+    ports: !override ["127.0.0.1::5432"]
+  redis-cache:
+    container_name: ${COMPOSE_PROJECT_NAME}-cache
+    ports: !override ["127.0.0.1:${LF_CACHE_PORT:?}:6379"]
+  redis-queue:
+    container_name: ${COMPOSE_PROJECT_NAME}-queue
+    ports: !override ["127.0.0.1:${LF_QUEUE_PORT:?}:6379"]
+  minio:
+    container_name: ${COMPOSE_PROJECT_NAME}-storage
+    ports: !override ["127.0.0.1::9000"]
+  minio-init:
+    container_name: ${COMPOSE_PROJECT_NAME}-init

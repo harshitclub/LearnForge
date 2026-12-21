@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+export const domainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(253)
+  .regex(
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/,
+    "Enter a domain such as company.com",
+  );
+
 export const createOrgBodySchema = z.strictObject({
   name: z.string().trim().min(2).max(120),
   slug: z
@@ -11,11 +21,7 @@ export const createOrgBodySchema = z.strictObject({
     .max(64),
   maxEmployees: z.number().int().min(0).max(1_000_000),
   canUploadCourses: z.boolean().optional().default(false),
-  allowedDomains: z
-    .array(z.string().trim().toLowerCase().min(3).max(255))
-    .max(20)
-    .optional()
-    .default([]),
+  allowedDomains: z.array(domainSchema).max(20).optional().default([]),
   initialAdminEmail: z.string().trim().email(),
 });
 
